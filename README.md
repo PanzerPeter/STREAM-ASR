@@ -9,51 +9,91 @@ from-scratch streaming speech recognizer for English, trained end to end on Libr
 Common Voice English on a single 12 GB consumer GPU.
 
 * **One model, two modes.** The same weights decode offline and streaming (320 ms chunks).
-* **Small and fast.** 63.1 M parameters; streaming real-time factor 0.05 with beam search and LM
-  rescoring, 13 ms to a first partial after each 320 ms chunk, and a constant 6.9 MB streaming state
+* **Small and fast.** 64.9 M parameters; streaming real-time factor 0.05 with beam search and LM
+  rescoring, 11 to 14 ms to a first partial after each 320 ms chunk, and a constant 6.9 MB streaming state
   for any stream length.
-* **Cheap to train.** 35.7 h from scratch on one RTX 5070, with no pretrained weights: the acoustic
+* **Cheap to train.** 37.8 h from scratch on one RTX 5070, with no pretrained weights: the acoustic
   model sees only LibriSpeech and Common Voice.
 * **Pure PyTorch.** No k2, icefall or external decoder: the banded RNN-T loss, Muon optimizer,
   label-looping decoder and beam search are all in this repository.
 
 ## Results
 
-Test WER (%, offline / streaming) of `transducer_avg.pt` + STREAM-LM. Rescoring weights are tuned on
-the matching dev set, never on test; Common Voice is the hard, accent-rich condition.
+Test WER (%, offline / streaming) of STREAM ASR v3.0, `transducer_avg.pt` + STREAM-LM. Rescoring
+weights are tuned on the matching dev set, never on test; Common Voice is the hard, accent-rich
+condition.
 
 | Decoding | LibriSpeech test-clean | LibriSpeech test-other | Common Voice test |
 |---|---|---|---|
-| greedy | 2.83 / 3.80 | 6.55 / 9.07 | 15.69 / 20.07 |
-| beam 10 | 2.89 / 3.76 | 6.50 / 8.75 | 15.43 / 19.31 |
-| beam 10 + LM + ILME | **2.29 / 2.88** | **5.46 / 7.19** | **13.42 / 16.80** |
-
-One fixed rescoring setting (α 0.8, β 0.2, length bonus 0.5) stays within 0.05 points of the tuned
-row on all six figures.
+| greedy | 2.49 / 3.31 | 5.67 / 7.87 | 14.00 / 17.95 |
+| beam 10 | 2.49 / 3.26 | 5.54 / 7.75 | 13.59 / 17.39 |
+| beam 10 + LM + ILME | **2.17 / 2.59** | **4.90 / 6.42** | **12.30 / 15.20** |
 
 Streaming is 320 ms chunks with 5.12 s of left context. On one RTX 5070: RTF 0.017 to 0.018 offline
-and 0.046 to 0.048 streaming with the LM, 11 to 14 ms to first partial, about 0.1 s to finalize.
-Full tables, the budget curve and the tuned weights are in
-[MODEL_ARCHITECTURE.md §12](MODEL_ARCHITECTURE.md#12-results).
+and 0.045 to 0.049 streaming with the LM, 11 to 14 ms to first partial, about 0.1 s to finalize.
+Full tables and the tuned weights are in
+[MODEL_ARCHITECTURE.md §14.1](MODEL_ARCHITECTURE.md#141-results-measured-2026-12-0506).
 
-## Quickstart: transcribe with the released weights
+### Against other models
+
+![STREAM ASR v3.0 against published English ASR models](docs/benchmarks.png)
+
+Every other figure is the authors' own: [icefall LibriSpeech results](https://github.com/k2-fsa/icefall/blob/master/egs/librispeech/ASR/RESULTS.md)
+(Zipformer-M and the causal Zipformer at 320 ms, both trained on the same 960 h),
+[NVIDIA FastConformer streaming](https://huggingface.co/nvidia/stt_en_fastconformer_hybrid_large_streaming_multi),
+[Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2),
+[Moonshine](https://arxiv.org/abs/2410.15608) and the
+[Open ASR Leaderboard](https://huggingface.co/spaces/hf-audio/open_asr_leaderboard) for Whisper
+large-v3. STREAM ASR's headline uses its own LM, the others do not; without it (small grey line in
+each cell) it is within 0.25 points of the same-size Zipformer streaming on test-clean and level on
+test-other. The large models win offline accuracy with 9 to 24× the parameters and 40× to 1,700×
+the labelled audio; none of them streams.
+
+### Version history
+
+Test WER (%, offline / streaming), beam + LM + ILME, each release measured with its own weights.
+
+| Version | Date | Params | Training | test-clean | test-other | Common Voice | What changed |
+|---|---|---|---|---|---|---|---|
+| **v3.0** | 2026-12 | 64.9 M | 37.8 h | **2.17 / 2.59** | **4.90 / 6.42** | **12.30 / 15.20** | lower LR, NorMuon, BPE-1024, self-conditioned CTC, MUSAN noise |
+| v2.5 | 2026-11 | 63.1 M | 35.7 h | 2.29 / 2.88 | 5.46 / 7.19 | 13.42 / 16.80 | Common Voice data, wider stacks, reworked LM |
+| v2.0 | 2026-11 | 36.7 M | 15.1 h | 2.64 / 3.18 | 6.51 / 8.87 | – | S2 encoder, banded RNN-T: v1.5's accuracy in under half the GPU time |
+| v1.5 | 2026-10 | 55.3 M | ~33 h | 2.57 / 3.43 | 6.57 / 9.01 | – | amplitude bounds, 600k batches |
+| v1.0 | 2026-08 | 55.3 M | ~11 h | 3.43 / 4.45 | 9.17 / 12.24 | – | first full 960 h release |
+
+Training is acoustic-model GPU time on one RTX 5070 (v1.5 includes a 6.3 h BEST-RQ pretrain).
+Each tag holds the code its weights need.
+
+## Quickstart: the local app
 
 ```bash
-git clone --branch v2.5 https://github.com/PanzerPeter/STREAM-ASR.git && cd STREAM-ASR
+git clone --branch v3.0 https://github.com/PanzerPeter/STREAM-ASR.git && cd STREAM-ASR
 uv venv .venv --python 3.12 && uv pip install -r requirements.txt
+.venv/bin/python -m src.slices.Demo.serve_demo
+```
 
-V=release/stream-asr-v2.5
-gh release download v2.5 -D $V -p '*.safetensors'
+The first run downloads the weights from the v3.0 release (470 MB, checked against
+`SHA256SUMS`) and opens `http://localhost:8000`: drop an audio file (WAV, FLAC, OGG or MP3, any
+sample rate) or talk into the microphone and watch the transcript stream in. The page switches the
+language model on and off and picks offline, streaming or automatic decoding per file; Space starts
+and stops the microphone. It runs on a CUDA GPU when there is one, else on the CPU. `--no-lm` skips
+the 210 MB LM, `--port` and `--no-browser` do what they say.
+
+## Command line
+
+```bash
+V=release/stream-asr-v3.0
+gh release download v3.0 -D $V -p '*.safetensors'
 (cd $V && sha256sum -c SHA256SUMS)
 
 .venv/bin/python -m src.slices.Decode.streaming_decode AUDIO.flac \
-    --checkpoint $V/model.safetensors --tokenizer $V/bpe500.model             # streaming
+    --checkpoint $V/model.safetensors --tokenizer $V/bpe1024.model             # streaming
 .venv/bin/python -m src.slices.Decode.streaming_decode AUDIO.flac --offline \
-    --checkpoint $V/model.safetensors --tokenizer $V/bpe500.model             # offline
+    --checkpoint $V/model.safetensors --tokenizer $V/bpe1024.model             # offline
 ```
 
-Input is 16 kHz mono speech. [release/stream-asr-v2.5/README.md](release/stream-asr-v2.5/README.md)
-is the model card: files, LM rescoring (`--lm-weight` and the LM's own files), the local web demo,
+The first command fetches the weights without the app. Input is 16 kHz mono speech. [release/stream-asr-v3.0/README.md](release/stream-asr-v3.0/README.md)
+is the model card: files, LM rescoring (`--lm-weight` and the LM's own files)
 and limitations.
 
 ## Train from scratch
@@ -71,16 +111,17 @@ uv venv .venv --python 3.12 && source .venv/bin/activate
 uv pip install -r requirements.txt
 python scripts/verify_env.py
 
-# data: LibriSpeech + Common Voice manifests, BPE-500 tokenizer, 2x speed-perturbed manifest,
-# CMVN, fp16 mel cache
+# data: LibriSpeech + Common Voice manifests, BPE tokenizer, 2x speed-perturbed manifest,
+# MUSAN noise manifest, CMVN, fp16 mel cache
 PYTHONPATH=. python scripts/build_manifests.py
 PYTHONPATH=. python scripts/build_cv_manifests.py
 PYTHONPATH=. python scripts/train_tokenizer.py
 PYTHONPATH=. python scripts/build_speed_perturb_manifest.py
+PYTHONPATH=. python scripts/build_noise_manifest.py data/musan   # MUSAN, openslr.org/17
 PYTHONPATH=. python scripts/compute_cmvn.py
 PYTHONPATH=. python scripts/precompute_features.py
 
-# transducer: 1.2M batches, ~36 h on an RTX 5070, then average the last five snapshots
+# transducer: 1.2M batches, ~38 h on an RTX 5070, then average the last five snapshots
 python -m src.slices.TrainAcousticModel.train_transducer
 PYTHONPATH=. python scripts/average_checkpoints.py --last-n 5
 
@@ -125,7 +166,7 @@ invariants and how the recipe was chosen.
 config/                 pydantic-validated YAML, one file per section (authoritative values)
 src/shared_kernel/      pure transforms + infra adapters (banded RNN-T loss, Muon, RoPE, IO, ...)
 src/slices/
-  BuildManifest/        manifests, 2x speed-perturbed manifest, BPE-500 tokenizer
+  BuildManifest/        manifests, 2x speed-perturbed manifest, BPE tokenizer, noise manifest
   ComputeCmvn/          global mean/std over a train sample
   ExtractFeatures/      fp16 mel cache, dataset, frame-bucket sampler, SpecAugment (GPU)
   TrainAcousticModel/   S2 encoder, predictor, joiner, banded RNN-T + CTC trainer
@@ -136,7 +177,7 @@ src/slices/
 scripts/                data prep, checkpoint averaging, safetensors export, step profiler
 tests/                  CPU suite (pytest), GPU gates under -m slow
 release/                model cards, tokenizer and checksums per released version
-docs/                   the README architecture sketch and the script that draws it
+docs/                   the README figures and the script that draws them
 ```
 
 The code follows Vertical Slice Architecture ([VSA.md](VSA.md)): slices talk only through artifact

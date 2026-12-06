@@ -11,7 +11,7 @@ Turn manifest rows into padded log-mel/token training batches.
 - Output: `FeatureBatch`; side effect: the fp16 mel cache
 
 ## Data Ownership
-- Consumes artifacts: `data/manifests/*.jsonl`, `data/tokenizer/bpe500.model`
+- Consumes artifacts: `data/manifests/*.jsonl`, the `model.tokenizer` file (BPE-1024)
 - Produces artifact: `data/features/mel/<split>.{f16,index.npy,header.json}`, the fp16 log-mel
   cache, read back through `FeatureCacheReader` as a mmap so the training epoch loop is GPU-bound.
 
@@ -53,3 +53,11 @@ present, fingerprint matching, index rows and `.f16` byte count agreeing with it
 interruption. Resume granularity is one split; there is no mid-split resume. Bucketing is by
 pre-subsampling frame count (num_samples // cfg.audio.hop_length), and perturbed rows carry the corrected
 `num_samples` so the budget stays accurate.
+
+Background noise (`augment.noise_prob` > 0): `NoiseBank` cuts one crop per row from the `musan` mel
+cache (fingerprinted against `data/manifests/musan.jsonl`, tiled when the recording is shorter),
+`NoisyCollator` attaches them to the batch as `FeatureBatch.noise` in the loader workers, and
+`mix_noise_batch(features, lengths, noise)` mixes them on the GPU before SpecAugment, exactly in
+the power domain (`logaddexp(x, n + log g)`, `g` from the mean mel power ratio over the valid
+frames and an SNR drawn per row). Padding is never touched.
+

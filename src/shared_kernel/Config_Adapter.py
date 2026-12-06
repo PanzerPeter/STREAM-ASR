@@ -23,6 +23,10 @@ class AugmentConfig(BaseModel):
     specaug_time_ratio: float
     specaug_max_time_masks: int
     specaug_max_time_fraction: float
+    noise_prob: float
+    noise_snr_db: tuple[float, float]
+    noise_manifest: str
+    noise_cache_split: str
 
 
 class FeaturesConfig(BaseModel):
@@ -46,10 +50,12 @@ class ModelConfig(BaseModel):
     stack_blocks: tuple[int, int, int, int]
     head_dim: int
     conv_kernel_size: int
+    conv_future: int
     gate_floor: float
     gate_init: float
     rope_base: float
     vocab_size: int
+    tokenizer: str
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -68,6 +74,7 @@ class TransducerConfig(BaseModel):
     predictor_context: int
     joiner_dim: int
     ctc_loss_scale: float
+    inter_ctc_loss_scale: float
     band_width: int
 
 
@@ -171,6 +178,7 @@ class OptimConfig(BaseModel):
     muon_momentum: float
     ns_steps: int
     weight_decay: float
+    muon_row_beta2: float
 
 
 class StreamConfig(BaseModel):

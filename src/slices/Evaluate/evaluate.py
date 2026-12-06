@@ -5,31 +5,35 @@
 # tuned on, so a test-other table can never be reported against weights tuned on dev-clean, and the
 # reports cannot land on the same path.
 #
-# The run has two passes, deliberately separated:
-#   quality  -- every ablation stage x {offline, streaming} decoded CONCURRENTLY (in worker
-#               processes -- see DecodePass) over the full manifest. WER/CER do not care who else
-#               is on the card, so this pass is free to buy wall clock with contention.
-#   timing   -- the same configurations re-run ALONE and serially over a strided subsample. RTF,
-#               first-partial latency and finalize cost are only meaningful without contention, so
-#               they are measured here and nowhere else.
+# The run has three phases over ONE pool of worker processes (see DecodePass), then a serial one:
+#   tune     -- the split's dev manifest decoded once per mode (acoustic beam with its LM and
+#               internal-LM terms kept apart), then the rescoring grid swept over that cache.
+#   quality  -- every test utterance decoded once per mode; every ablation stage's row is picked
+#               from that one decode, so a stage costs a ranking, not a pass. WER/CER do not care
+#               who else is on the card, so this phase is free to buy wall clock with contention.
+#   timing   -- each stage x mode re-run ALONE and serially through the live decode path over a
+#               strided subsample. RTF, first-partial latency and finalize cost are only meaningful
+#               without contention, so they are measured here and nowhere else; the same utterances
+#               also check the quality pass's hypotheses against the live decoder's (parity).
+# Utterances, not configurations, are split across the workers, in small shards: every worker stays
+# busy until the last shard, whatever the stage list.
 #
 # LM evaluation: the LM contributes at alpha (lm_weight) > 0 by rescoring the acoustic n-best. To
 # evaluate it *honestly* the weights are tuned on the split's dev manifest and frozen for the test
-# run -- automatic unless --no-tune or an explicit --lm-weight/--ilm-weight is given. Tuning decodes
-# dev once PER MODE acoustic-only, then sweeps --lm-grid x --ilm-grid over the cached
-# (acoustic, LM-sequence, internal-LM-sequence) scores for free: neither weight moves the acoustic
-# beam, so no grid point costs another decode. Offline and streaming get their own (alpha, beta) --
-# streaming's acoustic scores are weaker, and the weight that best offsets them is not the offline
-# one.
+# run -- automatic unless --no-tune or an explicit --lm-weight/--ilm-weight is given. Neither weight
+# moves the acoustic beam, so no grid point costs another decode. Offline and streaming get their
+# own (alpha, beta) -- streaming's acoustic scores are weaker, and the weight that best offsets them
+# is not the offline one.
 import argparse
 import hashlib
 import json
 import multiprocessing as mp
 import time
-from concurrent.futures import ProcessPoolExecutor
+from collections.abc import Callable, Iterable
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Any, Protocol
 
 import torch
 
@@ -38,18 +42,31 @@ from src.shared_kernel.Config_Adapter import get_config
 from src.shared_kernel.Tokenizer_Adapter import SentencePieceTokenizer
 from src.slices.Decode.StreamingDecode_Response import NbestEntry
 from src.slices.Evaluate.DecodePass import (
+    MODES,
     STAGES,
-    DecodePassJob,
-    RescoreCache,
-    run_job,
+    ShardJob,
+    UttDecode,
+    build_decoder,
+    model_and_tok,
+    run_shard,
+    stage_search,
     stage_uses_lm,
+    worker_init,
 )
-from src.slices.Evaluate.EvaluateCorpus_Handler import subsample
+from src.slices.Evaluate.EvaluateCorpus_Command import EvaluateCorpus_Command
+from src.slices.Evaluate.EvaluateCorpus_Handler import EvaluateCorpus_Handler, Tally, subsample
 from src.slices.Evaluate.EvaluateCorpus_Response import EvaluateCorpus_Response
 from src.slices.Evaluate.Metrics import word_errors
-from src.slices.Evaluate.Progress import log
+from src.slices.Evaluate.Progress import Progress, hms, log
+from src.slices.Evaluate.WordTiming import emission_latencies
 
-_MODES = ("offline", "streaming")
+# Utterances per worker task. Small enough that the last shards finish within seconds of each
+# other (no long tail with one busy worker) and the progress line moves; large enough that the
+# per-task pickling is noise next to a decode.
+_SHARD = 16
+
+# Per utterance: (reference, the beam n-best with its separate scoring terms).
+RescoreCache = list[tuple[str, list[NbestEntry]]]
 
 
 @dataclass(frozen=True)
@@ -71,17 +88,43 @@ _SPLITS = {
 }
 
 
-def _dispatch(jobs: list[DecodePassJob], workers: int) -> list[object]:
-    # Worker PROCESSES, not threads: see the header of DecodePass for the measurement that decided
-    # it. One job per process at a time, each rebuilding its own model, so the only shared state is
-    # the read-only checkpoint on disk. workers <= 1 runs inline -- no spawn cost, and the serial
-    # timing pass needs exactly that path.
-    if workers <= 1 or len(jobs) == 1:
-        return [run_job(j) for j in jobs]
-    with ProcessPoolExecutor(
-        max_workers=min(workers, len(jobs)), mp_context=mp.get_context("spawn")
-    ) as pool:
-        return list(pool.map(run_job, jobs))
+def _run_shards(
+    pool: ProcessPoolExecutor | None,
+    job: ShardJob,
+    rows: list[dict[str, Any]],
+    tag: str,
+    take: Callable[[UttDecode], None],
+    status: Callable[[], str] = lambda: "",
+) -> None:
+    # Feeds `rows` to the pool in shards and hands every decoded utterance to `take` as its shard
+    # completes, in completion order (callers only sum). No pool runs the shards inline, in order.
+    shards = [replace(job, rows=rows[i : i + _SHARD]) for i in range(0, len(rows), _SHARD)]
+    results: Iterable[list[UttDecode]] = (
+        map(run_shard, shards)
+        if pool is None
+        else (f.result() for f in as_completed([pool.submit(run_shard, s) for s in shards]))
+    )
+    prog = Progress(tag, len(rows))
+    done = 0
+    for utts in results:
+        for u in utts:
+            take(u)
+        done += len(utts)
+        prog.tick(done, status())
+    prog.done(status())
+
+
+def _pick_index(nb: list[NbestEntry], alpha: float, beta: float, bonus: float) -> int:
+    # THE ranking rule, shared by the dev sweep and the quality pass, and mirrored by the live
+    # rescorer (StreamingDecoder_Handler._search_rescore), which the timing pass checks:
+    #     acoustic + alpha*lm - beta*ilm + bonus*len
+    # First max wins ties, as the live rescorer's stable sort keeps the acoustic order among ties.
+    best_i, best_score = 0, float("-inf")
+    for i, h in enumerate(nb):
+        score = h.acoustic + alpha * h.lm - beta * h.ilm + bonus * len(h.ids)
+        if score > best_score:
+            best_i, best_score = i, score
+    return best_i
 
 
 # Per utterance: the n-best, each entry's word-error count against the reference, and the reference
@@ -114,25 +157,15 @@ def _sweep(
     # Pure (alpha, beta, length_bonus) sweep over cached scores -- no decoding, no re-alignment.
     # For each point, each utterance emits the n-best hypothesis maximising
     #     acoustic + alpha*lm - beta*ilm + length_bonus*len
-    # and the corpus WER over those picks scores the point. The ranking expression must match the
-    # live decode one (StreamingDecoder_Handler._search_rescore) so the weights chosen here are the
-    # weights used there. _prepare already aligned every hypothesis, so a point costs one argmax
-    # per utterance -- a 13x7x8 grid is seconds of CPU inside a pass that costs GPU hours.
+    # and the corpus WER over those picks scores the point, by the same _pick_index the quality
+    # pass ranks with. _prepare already aligned every hypothesis, so a point costs one argmax per
+    # utterance -- a 13x7x8 grid is seconds of CPU inside a pass that costs GPU hours.
     total_words = max(1, sum(p[2] for p in prepared))
     wer_by_point: dict[tuple[float, float, float], float] = {}
     for alpha in alpha_grid:
         for beta in beta_grid:
             for bonus in lb_grid:
-                errors = 0
-                for nb, errs, _ in prepared:
-                    # First-max wins ties, matching the live rescorer: its sort is stable, so tied
-                    # hypotheses keep the acoustic beam's order there too.
-                    best_i, best_score = 0, float("-inf")
-                    for i, h in enumerate(nb):
-                        score = h.acoustic + alpha * h.lm - beta * h.ilm + bonus * len(h.ids)
-                        if score > best_score:
-                            best_i, best_score = i, score
-                    errors += errs[best_i]
+                errors = sum(errs[_pick_index(nb, alpha, beta, bonus)] for nb, errs, _ in prepared)
                 wer_by_point[(alpha, beta, bonus)] = errors / total_words
     return wer_by_point
 
@@ -161,53 +194,43 @@ def _oracle_wer(cache: RescoreCache, tok: _Tok) -> float:
 
 
 def _tune_rescore_weights(
+    pool: ProcessPoolExecutor | None,
     tok: _Tok,
-    checkpoint: str,
-    tokenizer_path: str,
-    dev_manifest: str,
+    job: ShardJob,
+    dev_rows: list[dict[str, Any]],
     alpha_grid: list[float],
     beta_grid: list[float],
     lb_grid: list[float],
-    limit: int | None,
-    workers: int,
 ) -> dict[str, dict[str, float | None]]:
-    # Rescore-mode tuning, per mode: decode dev ONCE acoustic-only (LM off), cache each utterance's
-    # n-best with its acoustic / external-LM / internal-LM terms kept apart, then sweep the whole
-    # (alpha, beta) grid over the cache for free. The two modes' dev decodes are independent, so
-    # they run as two worker processes exactly like the quality pass.
-    rows = subsample(load_manifest(dev_manifest), limit)
-    log(
-        f"--- tuning (alpha, beta, length_bonus) on {dev_manifest}: n={len(rows)}, per mode, "
-        f"{len(alpha_grid)}x{len(beta_grid)}x{len(lb_grid)} grid points swept over ONE cached "
-        f"decode each"
-    )
-    # lm_weight=1.0 only has to make the worker BUILD an LM: the job returns raw, unweighted LM and
-    # ILM terms, so this weight never enters a score. The searcher is the full-beam one either way.
-    jobs = [
-        DecodePassJob(
-            kind="nbest",
-            checkpoint=checkpoint,
-            tokenizer=tokenizer_path,
-            stage="beam_lm",
-            mode=mode,
-            manifest=dev_manifest,
-            limit=limit,
-            lm_weight=1.0,
-            ilm_weight=0.0,
-            length_bonus=0.0,
-            measure_timing=False,
-            label=f"tune-decode/{mode}",
-        )
-        for mode in _MODES
-    ]
-    caches = [cast(RescoreCache, c) for c in _dispatch(jobs, workers)]
+    # Rescore-mode tuning, per mode: decode dev ONCE (acoustic beam, LM and internal-LM terms kept
+    # apart), then sweep the whole (alpha, beta, length_bonus) grid over that cache for free.
+    caches: dict[str, RescoreCache] = {m: [] for m in MODES}
+
+    def take(u: UttDecode) -> None:
+        for m in MODES:
+            caches[m].append((u.ref, u.hyps[("beam", m)]))
+
+    _run_shards(pool, job, dev_rows, "tune", take)
 
     tuned: dict[str, dict[str, float | None]] = {}
-    for mode, cache in zip(_MODES, caches):
-        prepared = _prepare(cache, tok)
+    for mode in MODES:
+        prepared = _prepare(caches[mode], tok)
         wer_by_point = _sweep(prepared, alpha_grid, beta_grid, lb_grid)
         best = min(wer_by_point, key=lambda p: wer_by_point[p])
         acoustic = wer_by_point.get((0.0, 0.0, 0.0))
+        oracle = _oracle_from(prepared)
+        log.info(
+            f"tune      {mode:<9} alpha={best[0]} beta={best[1]} lb={best[2]}  "
+            f"dev WER {100 * wer_by_point[best]:.2f}%"
+            + (f"  (acoustic {100 * acoustic:.2f}%)" if acoustic is not None else "")
+            + f"  n-best oracle {100 * oracle:.2f}%"
+        )
+        # The runners-up show how flat the optimum is: a near-tie means the choice is noise.
+        for point in sorted(wer_by_point, key=lambda p: wer_by_point[p])[1:5]:
+            log.info(
+                f"{'':<20}alpha={point[0]} beta={point[1]} lb={point[2]}  "
+                f"dev WER {100 * wer_by_point[point]:.2f}%"
+            )
         # A weight sitting on its own ceiling means the grid, not the data, chose it.
         for name, value, grid in (
             ("alpha", best[0], alpha_grid),
@@ -215,35 +238,118 @@ def _tune_rescore_weights(
             ("length_bonus", best[2], lb_grid),
         ):
             if len(grid) > 1 and value == max(grid):
-                log(
-                    f"WARNING: {name}={value} is the TOP of its grid -- widen it, "
-                    f"the optimum may lie beyond"
+                log.warning(
+                    f"tune      {mode}: {name}={value} is the TOP of its grid; widen it, the "
+                    f"optimum may lie beyond"
                 )
-        ranked = sorted(wer_by_point, key=lambda p: wer_by_point[p])
-        log(f"--- {mode} dev sweep (n={len(rows)}), {len(wer_by_point)} points, top 10 ---")
-        for point in ranked[:10]:
-            mark = "  <- best" if point == best else ""
-            log(
-                f"    alpha={point[0]:<5} beta={point[1]:<5} lb={point[2]:<5} "
-                f"dev WER={100 * wer_by_point[point]:6.2f}%{mark}"
-            )
-        oracle = _oracle_from(prepared)
-        log(
-            f"    selected alpha={best[0]} beta={best[1]} lb={best[2]}"
-            f"  dev WER={100 * wer_by_point[best]:.2f}%"
-            + (f" (acoustic-only {100 * acoustic:.2f}%)" if acoustic is not None else "")
-            + f" | n-best oracle {100 * oracle:.2f}% -- the floor this beam can be rescored to"
-        )
         tuned[mode] = {
             "lm_weight": best[0],
             "ilm_weight": best[1],
             "length_bonus": best[2],
             "dev_wer": wer_by_point[best],
-            "dev_wer_acoustic": acoustic,  # None unless (0, 0) was on the grid
+            "dev_wer_acoustic": acoustic,  # None unless (0, 0, 0) was on the grid
             "dev_oracle_wer": oracle,
-            "dev_utts": float(len(rows)),
+            "dev_utts": float(len(dev_rows)),
         }
     return tuned
+
+
+def _quality_pass(
+    pool: ProcessPoolExecutor | None,
+    tok: SentencePieceTokenizer,
+    job: ShardJob,
+    stages: list[str],
+    weights: dict[str, tuple[float, float, float]],
+    probe_paths: set[str],
+) -> tuple[dict[tuple[str, str], Tally], dict[tuple[str, str], Tally]]:
+    # Every stage x mode row from one decode per utterance and mode. `probe` re-tallies the timing
+    # pass's utterances alone, for the parity check against the live decode path.
+    keys = [(s, m) for s in stages for m in MODES]
+    tallies = {k: Tally() for k in keys}
+    probe = {k: Tally() for k in keys}
+
+    def take(u: UttDecode) -> None:
+        for stage, mode in keys:
+            nb = u.hyps[(stage_search(stage), mode)]
+            # beam applies only the length bonus; its live decoder has no LM and zeroes beta.
+            a, b, lb = weights[mode] if stage_uses_lm(stage) else (0.0, 0.0, weights[mode][2])
+            h = nb[_pick_index(nb, a, b, lb)] if nb else None
+            ids, emit_s = (h.ids, h.emit_s) if h is not None else ([], [])
+            text = tok.decode(ids)
+            lats: list[float] = []
+            if mode == "streaming" and u.ref_ends is not None:
+                lats = emission_latencies(u.ref, text, u.ref_ends, ids, emit_s, tok)
+            tallies[(stage, mode)].add(u.ref, text, u.audio_s, lats)
+            if u.audio_filepath in probe_paths:
+                probe[(stage, mode)].add(u.ref, text, u.audio_s)
+
+    def status() -> str:
+        return "  ".join(
+            f"{m[:3]} " + "/".join(f"{100 * tallies[(s, m)].wer:.2f}" for s in stages)
+            for m in MODES
+        )
+
+    log.info(f"quality   running WER % per mode: {' / '.join(stages)}")
+    _run_shards(pool, job, job.rows, "quality", take, status)
+    return tallies, probe
+
+
+def _timing_pass(
+    checkpoint: str,
+    tokenizer: str,
+    plan: list[tuple[str, str]],
+    weights: dict[str, tuple[float, float, float]],
+    rows: list[dict[str, Any]],
+) -> list[EvaluateCorpus_Response]:
+    # In THIS process, one configuration after another, through the live decoder of each stage:
+    # whatever these numbers are, they are one decoder's alone.
+    model, tok = model_and_tok(checkpoint, tokenizer)
+    out = []
+    with torch.no_grad():
+        for stage, mode in plan:
+            dec = build_decoder(model, tok, stage, *weights[mode])
+            out.append(
+                EvaluateCorpus_Handler(dec).run(
+                    EvaluateCorpus_Command(rows=rows, mode=mode, ablation_stage=stage)
+                )
+            )
+    return out
+
+
+def _parity(
+    plan: list[tuple[str, str]],
+    probe: dict[tuple[str, str], Tally],
+    timed: list[EvaluateCorpus_Response],
+) -> list[str]:
+    # The quality pass ranks cached n-bests and builds streaming memory in one batched window; the
+    # timing pass runs the live chunk loop and rescorer. On the same utterances their error counts
+    # must agree, or one of the two paths is not computing what the report says it does.
+    mismatched = []
+    for (stage, mode), t in zip(plan, timed):
+        q = probe[(stage, mode)]
+        if (q.n, q.w_err, q.c_err) != (t.num_utts, t.num_word_errors, t.num_char_errors):
+            mismatched.append(f"{stage}/{mode}")
+            log.warning(
+                f"parity    {stage}/{mode}: live decode {t.num_word_errors} word / "
+                f"{t.num_char_errors} char errors, quality pass {q.w_err} / {q.c_err} "
+                f"over the same {q.n} utts"
+                + (
+                    "  (streaming: fp round-off between the batched window and the chunk loop "
+                    "can flip a near-tie; a large gap is a bug)"
+                    if mode == "streaming"
+                    else "  (offline runs identical code: any gap is a bug)"
+                )
+            )
+    if not mismatched:
+        log.info(
+            f"parity    live decode path == quality pass on all {len(plan)} configurations "
+            f"({probe[plan[0]].n} utts)"
+        )
+    return mismatched
+
+
+def _section(title: str) -> None:
+    log.info(f"── {title} " + "─" * max(0, 74 - len(title)))
 
 
 def _print_table(rows: list[EvaluateCorpus_Response]) -> None:
@@ -251,24 +357,24 @@ def _print_table(rows: list[EvaluateCorpus_Response]) -> None:
     def cell(value: float | None, fmt: str, unit: str = "", scale: float = 1.0) -> str:
         return ("-" if value is None else f"{value * scale:{fmt}}{unit}").rjust(10)
 
-    log("")
-    log(
+    log.info(
         f"{'stage':<18}{'mode':<10}{'WER':>8}{'CER':>8}{'RTF':>10}{'finalize':>10}"
         f"{'partial':>10}{'n':>7}   word errors"
     )
-    log("-" * 95)
+    log.info("-" * 95)
     for r in rows:
-        log(
+        log.info(
             f"{r.stage:<18}{r.mode:<10}{100 * r.wer:>7.2f}%{100 * r.cer:>7.2f}%"
             f"{cell(r.rtf, '.3f')}{cell(r.finalize_s, '.3f', 's')}"
             f"{cell(r.latency_s, '.0f', 'ms', 1000.0)}"
             f"{r.num_utts:>7}   {r.num_word_errors}/{r.num_ref_words}"
         )
-    log("")
     # Where the errors sit (first 2 / middle / last 2 words, deletions in brackets) and how late a
     # correct word is shown after it ends, in audio seconds (streaming only).
-    log(f"{'stage':<18}{'mode':<10}{'first-2':>14}{'middle':>14}{'last-2':>14}{'emit p50/p90':>16}")
-    log("-" * 86)
+    log.info(
+        f"{'stage':<18}{'mode':<10}{'first-2':>14}{'middle':>14}{'last-2':>14}{'emit p50/p90':>16}"
+    )
+    log.info("-" * 86)
     for r in rows:
 
         def edge(err: float, dele: float) -> str:
@@ -279,11 +385,10 @@ def _print_table(rows: list[EvaluateCorpus_Response]) -> None:
             if r.emission_latency_median_s is None
             else f"{r.emission_latency_median_s:.2f}/{r.emission_latency_p90_s or 0.0:.2f}s"
         )
-        log(
+        log.info(
             f"{r.stage:<18}{r.mode:<10}{edge(r.first_err, r.first_del)}"
             f"{edge(r.middle_err, r.middle_del)}{edge(r.last_err, r.last_del)}{emit:>16}"
         )
-    log("")
 
 
 def main() -> None:
@@ -317,7 +422,7 @@ def main() -> None:
     # The averaged tail, not transducer_best.pt: `_best` is one validation's minimum, so part of
     # its lead over its neighbours is noise. Run scripts/average_checkpoints.py after training.
     ap.add_argument("--checkpoint", default="data/checkpoints/transducer_avg.pt")
-    ap.add_argument("--tokenizer", default="data/tokenizer/bpe500.model")
+    ap.add_argument("--tokenizer", default=get_config().model.tokenizer)
     ap.add_argument(
         "--limit",
         type=int,
@@ -407,137 +512,160 @@ def main() -> None:
     unknown = [s for s in stages if s not in STAGES]
     if unknown:
         raise SystemExit(f"unknown stage(s) {unknown}; known: {sorted(STAGES)}")
+    uses_lm = any(stage_uses_lm(s) for s in stages)
 
-    # The parent never loads the model: every decode pass runs in a worker that builds its own, and
-    # the serial timing pass reuses one of those workers' path in-process. Only the tokenizer is
-    # needed here, to turn cached n-best ids back into text during the weight sweep.
+    # The parent never loads the model before the timing pass: every decode runs in a worker that
+    # builds its own. Only the tokenizer is needed here, to turn n-best ids back into text.
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tok = SentencePieceTokenizer(args.tokenizer)
-    n_test = len(subsample(load_manifest(sp.test_manifest), args.limit))
+    test_rows = subsample(load_manifest(sp.test_manifest), args.limit)
+    probe_rows = subsample(test_rows, probe_n) if probe_n > 0 else []
 
     gpu = torch.cuda.get_device_name(0) if device == "cuda" else "cpu"
-    log(f"=== evaluate: {sp.name} =========================================")
-    log(f"  test      {sp.test_manifest}  (n={n_test})")
-    log(f"  dev       {sp.dev_manifest}")
-    log(f"  model     {args.checkpoint}  |  tokenizer {args.tokenizer}")
-    log(f"  device    {device} ({gpu})")
-    log(
+    _section(f"evaluate {sp.name}")
+    log.info(f"  test      {sp.test_manifest}  (n={len(test_rows)})")
+    log.info(f"  dev       {sp.dev_manifest}")
+    log.info(f"  model     {args.checkpoint}  |  tokenizer {args.tokenizer}")
+    log.info(f"  device    {device} ({gpu})")
+    log.info(
         f"  decode    beam={cfg.decode.beam_size} chunk={cfg.decode.chunk_size} "
         f"left={cfg.decode.left_context} tail={cfg.decode.tail_chunks} "
-        f"max_symbols={cfg.decode.max_symbols} length_bonus={cfg.decode.length_bonus}"
+        f"max_symbols={cfg.decode.max_symbols}"
     )
-    log(f"  stages    {', '.join(stages)} x {', '.join(_MODES)}")
-    log(f"  passes    quality: {workers} worker process(es) | timing: serial, n={probe_n}")
-    log("=" * 78)
+    log.info(f"  stages    {', '.join(stages)} x {', '.join(MODES)}")
+    log.info(
+        f"  passes    quality: {workers} worker process(es), {_SHARD}-utt shards | "
+        f"timing: serial, n={len(probe_rows)}"
+    )
 
     t_start = time.perf_counter()
+    phase_s: dict[str, float] = {}
     fixed_weight = any(w is not None for w in (args.lm_weight, args.ilm_weight, args.length_bonus))
     fixed = args.on_dev or args.no_tune or fixed_weight
     tuning: dict[str, dict[str, float | None]] = {}
-    if any(stage_uses_lm(s) for s in stages) and not fixed:
-        tuning = _tune_rescore_weights(
-            tok,
-            args.checkpoint,
-            args.tokenizer,
-            sp.dev_manifest,
-            [float(x) for x in args.lm_grid.split(",")],
-            [float(x) for x in args.ilm_grid.split(",")],
-            [float(x) for x in args.lb_grid.split(",")],
-            args.tune_limit,
-            workers,
-        )
-        weights = {
-            m: (
-                float(tuning[m]["lm_weight"] or 0.0),
-                float(tuning[m]["ilm_weight"] or 0.0),
-                float(tuning[m]["length_bonus"] or 0.0),
-            )
-            for m in _MODES
-        }
-    else:
-        # CLI override wins, else the configured value. The authoritative decode.yaml keeps
-        # lm_weight=0.0 (the alpha=0 regression lock), so sweeps never mutate it.
-        a = args.lm_weight if args.lm_weight is not None else cfg.decode.lm_weight
-        b = args.ilm_weight if args.ilm_weight is not None else cfg.decode.ilm_weight
-        lb = args.length_bonus if args.length_bonus is not None else cfg.decode.length_bonus
-        weights = {m: (a, b, lb) for m in _MODES}
-        log(f"--- fixed weights (no dev sweep): alpha={a} beta={b} lb={lb}")
-    for m in _MODES:
-        log(f"    {m:<9} alpha={weights[m][0]} beta={weights[m][1]} lb={weights[m][2]}")
-    for stage in stages:
-        if stage_uses_lm(stage) and max(weights[m][0] for m in _MODES) <= 0:
-            # Otherwise this stage silently equals the pure-acoustic beam and the report misleads.
-            log(
-                f"WARNING: stage '{stage}' uses the LM but alpha=0 -> LM inactive; drop --no-tune "
-                f"or pass --lm-weight > 0 to evaluate it"
-            )
-
-    plan = [(stage, mode) for stage in stages for mode in _MODES]
-
-    def job(stage: str, mode: str, limit: int | None, timed: bool, tag: str) -> DecodePassJob:
-        return DecodePassJob(
-            kind="score",
-            checkpoint=args.checkpoint,
-            tokenizer=args.tokenizer,
-            stage=stage,
-            mode=mode,
-            manifest=sp.test_manifest,
-            limit=limit,
-            lm_weight=weights[mode][0],
-            ilm_weight=weights[mode][1],
-            length_bonus=weights[mode][2],
-            measure_timing=timed,
-            label=tag,
-        )
-
-    log(f"--- quality pass: {len(plan)} decode passes over n={n_test}, {workers} at a time ---")
-    # Slowest first (beam_lm before greedy, streaming before offline): with fewer workers than
-    # jobs, a long job started last is a long tail nothing overlaps.
-    order = sorted(plan, key=lambda p: (-stages.index(p[0]), p[1] != "streaming"))
-    quality = dict(
-        zip(
-            order,
-            [
-                cast(EvaluateCorpus_Response, r)
-                for r in _dispatch(
-                    [job(s, m, args.limit, False, f"{s}/{m}") for s, m in order], workers
-                )
-            ],
-        )
+    job = ShardJob(
+        checkpoint=args.checkpoint,
+        tokenizer=args.tokenizer,
+        rows=[],
+        greedy=any(stage_search(s) == "greedy" for s in stages),
+        beam=any(stage_search(s) == "beam" for s in stages),
+        lm=uses_lm,
+        latency=True,
     )
-
-    rows = [quality[p] for p in plan]
-    if probe_n > 0:
-        log(
-            f"--- timing pass: serial, n={probe_n} strided utts per configuration (RTF/latency are "
-            f"only meaningful with the GPU to themselves) ---"
-        )
-        # workers=1 keeps this in THIS process, one job after another: whatever these numbers are,
-        # they are one decoder's alone.
-        probes = [
-            cast(EvaluateCorpus_Response, r)
-            for r in _dispatch(
-                [job(s, m, probe_n, True, f"timing {s}/{m}") for s, m in plan], workers=1
+    # One pool for tuning and the quality pass: workers keep their model and LM between them. It
+    # closes before the timing pass, which must have the GPU to itself.
+    pool = (
+        ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"), initializer=worker_init)
+        if workers > 1
+        else None
+    )
+    try:
+        if uses_lm and not fixed:
+            dev_rows = subsample(load_manifest(sp.dev_manifest), args.tune_limit)
+            _section("tune")
+            log.info(
+                f"tune      {sp.dev_manifest} (n={len(dev_rows)}): one decode per mode, "
+                f"{len(args.lm_grid.split(','))}x{len(args.ilm_grid.split(','))}"
+                f"x{len(args.lb_grid.split(','))} (alpha, beta, length_bonus) grid swept over it"
             )
-        ]
-        rows = [
-            replace(row, rtf=p.rtf, latency_s=p.latency_s, finalize_s=p.finalize_s)
-            for row, p in zip(rows, probes)
-        ]
+            t0 = time.perf_counter()
+            tuning = _tune_rescore_weights(
+                pool,
+                tok,
+                replace(job, greedy=False, beam=True, lm=True, latency=False),
+                dev_rows,
+                [float(x) for x in args.lm_grid.split(",")],
+                [float(x) for x in args.ilm_grid.split(",")],
+                [float(x) for x in args.lb_grid.split(",")],
+            )
+            phase_s["tune"] = time.perf_counter() - t0
+            weights = {
+                m: (
+                    float(tuning[m]["lm_weight"] or 0.0),
+                    float(tuning[m]["ilm_weight"] or 0.0),
+                    float(tuning[m]["length_bonus"] or 0.0),
+                )
+                for m in MODES
+            }
+        else:
+            # CLI override wins, else the configured value. The authoritative decode.yaml keeps
+            # lm_weight=0.0 (the alpha=0 regression lock), so sweeps never mutate it.
+            a = args.lm_weight if args.lm_weight is not None else cfg.decode.lm_weight
+            b = args.ilm_weight if args.ilm_weight is not None else cfg.decode.ilm_weight
+            lb = args.length_bonus if args.length_bonus is not None else cfg.decode.length_bonus
+            weights = {m: (a, b, lb) for m in MODES}
+            _section("weights")
+            log.info("weights   fixed (no dev sweep)")
+        for m in MODES:
+            log.info(
+                f"weights   {m:<9} alpha={weights[m][0]} beta={weights[m][1]} lb={weights[m][2]}"
+            )
+        if uses_lm and max(weights[m][0] for m in MODES) <= 0:
+            # Otherwise the LM stage silently equals the pure-acoustic beam and the report misleads.
+            log.warning(
+                "weights   an LM stage is requested but alpha=0, so the LM is inactive; drop "
+                "--no-tune or pass --lm-weight > 0 to evaluate it"
+            )
 
+        _section("quality")
+        log.info(f"quality   {sp.test_manifest} (n={len(test_rows)})")
+        t0 = time.perf_counter()
+        tallies, probe = _quality_pass(
+            pool,
+            tok,
+            replace(job, rows=test_rows),
+            stages,
+            weights,
+            {r["audio_filepath"] for r in probe_rows},
+        )
+        phase_s["quality"] = time.perf_counter() - t0
+    except BaseException:
+        # Interrupted or failed: without this, shutdown waits for every running shard, whose
+        # results nothing will read. ponytail: private attribute; Python 3.14 has terminate_workers.
+        for proc in list(getattr(pool, "_processes", {}).values()):
+            proc.terminate()
+        raise
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+
+    plan = [(stage, mode) for stage in stages for mode in MODES]
+    rows = [tallies[p].response(*p) for p in plan]
+    mismatched: list[str] = []
+    if probe_rows:
+        _section("timing")
+        log.info(
+            f"timing    serial, n={len(probe_rows)} strided utts per configuration "
+            f"(RTF/latency only mean something with the GPU to themselves)"
+        )
+        t0 = time.perf_counter()
+        timed = _timing_pass(args.checkpoint, args.tokenizer, plan, weights, probe_rows)
+        phase_s["timing"] = time.perf_counter() - t0
+        rows = [
+            replace(row, rtf=t.rtf, latency_s=t.latency_s, finalize_s=t.finalize_s)
+            for row, t in zip(rows, timed)
+        ]
+        mismatched = _parity(plan, probe, timed)
+
+    _section("result")
     _print_table(rows)
+    wall_s = time.perf_counter() - t_start
+    log.info(
+        "wall      "
+        + "  ".join(f"{k} {hms(v)}" for k, v in phase_s.items())
+        + f"  | total {hms(wall_s)}"
+    )
     out = Path(args.report or cfg.eval.report_path.format(split=sp.name))
     out.parent.mkdir(parents=True, exist_ok=True)
     # Artifact paths are reused across versions (every run writes transducer_avg.pt, and the
     # previous one is moved aside), so a path alone does not say which model scored; a digest does.
-    uses_lm = any(stage_uses_lm(s) for s in stages)
     lm_checkpoint, lm_tokenizer = (
         (cfg.decode.lm_checkpoint, cfg.lm.tokenizer) if uses_lm else (None, None)
     )
     sha256 = {}
-    for p in filter(None, (args.checkpoint, args.tokenizer, lm_checkpoint, lm_tokenizer)):
-        with open(p, "rb") as f:
-            sha256[p] = hashlib.file_digest(f, "sha256").hexdigest()
+    for path in filter(None, (args.checkpoint, args.tokenizer, lm_checkpoint, lm_tokenizer)):
+        with open(path, "rb") as f:
+            sha256[path] = hashlib.file_digest(f, "sha256").hexdigest()
     # Which split produced these numbers, and where the weights came from, is part of the result --
     # a test-other table is not comparable to a test-clean one, and neither is comparable to a run
     # whose alpha was fixed by hand.
@@ -562,22 +690,30 @@ def main() -> None:
                         "ilm_weight": weights[m][1],
                         "length_bonus": weights[m][2],
                     }
-                    for m in _MODES
+                    for m in MODES
                 },
                 "tuning": tuning,
                 "timing": {
-                    "measured": "serial, contention-free" if probe_n > 0 else "not measured",
-                    "probe_utts": probe_n,
+                    "measured": "serial, contention-free" if probe_rows else "not measured",
+                    "probe_utts": len(probe_rows),
                     "quality_pass_workers": workers,
+                    # The quality pass's streaming memory is the batched decode_window; the timing
+                    # pass ran the live chunk loop. Configurations whose error counts disagreed:
+                    "parity_mismatches": mismatched,
                 },
-                "wall_s": time.perf_counter() - t_start,
+                "phase_s": phase_s,
+                "wall_s": wall_s,
                 "rows": [asdict(r) for r in rows],
             },
             indent=2,
         )
     )
-    log(f"wrote {out}  (total {time.perf_counter() - t_start:.0f}s)")
+    log.info(f"wrote     {out}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        log.warning("interrupted, no report written")
+        raise SystemExit(130)

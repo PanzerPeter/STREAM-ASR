@@ -36,7 +36,7 @@ class TransducerTrainCommand:
         DevSplit("other", "data/manifests/dev-other.jsonl", "dev-other"),
     )
     cache_dir: str = "data/features/mel"
-    tokenizer_model: str = "data/tokenizer/bpe500.model"
+    tokenizer_model: str = field(default_factory=lambda: get_config().model.tokenizer)
     # A missing file is an error here, not the encoder's silent mean 0 / std 1 fallback.
     cmvn_path: str = "data/features/cmvn.pt"
     ckpt_dir: str = "data/checkpoints"

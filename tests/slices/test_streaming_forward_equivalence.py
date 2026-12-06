@@ -57,3 +57,32 @@ def test_unaligned_window_is_rejected():
     model = TransducerModel(cmvn_path=None)
     with pytest.raises(ValueError, match="multiples of 4"):
         model.encoder(torch.randn(1, 64, 80), torch.tensor([64]), chunk_size=6)
+
+
+@pytest.mark.parametrize("n_mel,chunk,left", [(437, 8, 16), (301, 4, 4), (517, 16, -1)])
+def test_chunk_conv_streams_like_batched(monkeypatch, n_mel, chunk, left):
+    # DCConv (model.conv_future): the conv reads ahead only inside the chunk, so streaming ==
+    # batched still holds, and later chunks never move earlier outputs. Taps are drawn non-zero,
+    # since their zero init would make both checks vacuous.
+    import src.slices.TrainAcousticModel.FusedBranchBlock as block_module
+    import src.slices.TrainAcousticModel.S2Encoder as encoder_module
+    from src.shared_kernel.Config_Adapter import get_config
+
+    cfg = get_config()
+    patched = cfg.model_copy(update={"model": cfg.model.model_copy(update={"conv_future": 7})})
+    for module in (block_module, encoder_module):
+        monkeypatch.setattr(module, "get_config", lambda: patched)
+    torch.manual_seed(0)
+    model = TransducerModel(cmvn_path=None).eval()
+    with torch.no_grad():
+        for block in model.modules():
+            if isinstance(block, block_module.FusedBranchBlock):
+                block.future_w.normal_(0, 0.3)
+        feats = torch.randn(1, n_mel, 80)
+        ref, keep = model.decode_window(feats, torch.tensor([n_mel]), chunk, left, 1)
+        k = int(keep)
+        assert torch.allclose(ref[:, :k], _stream(model, feats, chunk, left, 1), atol=1e-4)
+        later = feats.clone()
+        later[:, chunk * 8 :] += torch.randn_like(later[:, chunk * 8 :])  # from chunk 2 on
+        moved, _ = model.decode_window(later, torch.tensor([n_mel]), chunk, left, 1)
+        assert torch.equal(moved[:, :chunk], ref[:, :chunk])  # chunks 0 and 1: chunk/2 frames each

@@ -12,7 +12,7 @@ Transcribe audio with the trained transducer, streaming or offline, via a single
 
 ## Data Ownership
 - Consumes artifacts: `data/checkpoints/transducer_avg.pt` (the averaged tail of
-  `TrainAcousticModel`'s snapshots), `data/tokenizer/bpe500.model`, `data/features/cmvn.pt` (loaded
+  `TrainAcousticModel`'s snapshots), `data/tokenizer/bpe1024.model`, `data/features/cmvn.pt` (loaded
   inside the encoder), and `data/checkpoints/lm_best.pt` + `data/tokenizer/lm8k.model` (`lm.tokenizer`)
   when `decode.lm_weight > 0`. The LM pair can be overridden per handler (`lm_checkpoint`,
   `lm_tokenizer`), which is how a released `.safetensors` LM is used.
@@ -62,6 +62,10 @@ to fp32 round-off (`test_streaming_forward_equivalence`, `test_streaming_decode`
 
 **Greedy.** `beam_size == 1` runs the model's label-looping greedy (`TransducerModel.greedy_decode`),
 exact for greedy with one joiner call per emitted token; the beam is the Graves A/B search.
+
+**Cached n-best.** `nbest_terms(memory, streaming)` returns the search's n-best with the unweighted
+LM and internal-LM terms kept apart (0.0 without an LM) and each hypothesis' emission times, so
+Evaluate ranks one decode at any weights by the same expression as `_search_rescore`.
 
 **Emission times.** The response carries the best hypothesis' `token_ids` and `token_emit_s`: per
 token, the audio time it could first be shown (end of its chunk streaming, end of its frame

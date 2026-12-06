@@ -4,6 +4,7 @@ import argparse
 import torch
 
 from src.shared_kernel.Checkpoint_Adapter import load_checkpoint
+from src.shared_kernel.Config_Adapter import get_config
 from src.shared_kernel.Tokenizer_Adapter import SentencePieceTokenizer
 from src.slices.TrainAcousticModel.TransducerModel import TransducerModel
 from src.slices.Decode.StreamingDecoder_Handler import StreamingDecoder_Handler
@@ -14,7 +15,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("audio_path")
     ap.add_argument("--checkpoint", default="data/checkpoints/transducer_avg.pt")
-    ap.add_argument("--tokenizer", default="data/tokenizer/bpe500.model")
+    ap.add_argument("--tokenizer", default=get_config().model.tokenizer)
     ap.add_argument("--offline", action="store_true")
     # LM rescoring is off unless --lm-weight > 0 (decode.yaml's zero is the pure-acoustic decoder).
     ap.add_argument(

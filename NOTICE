@@ -38,3 +38,7 @@ https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu), made available
 under the Open Data Commons Attribution License (ODC-By) v1.0 and subject to
 the terms of use of the underlying Common Crawl data. FineWeb-Edu text is not
 part of this repository.
+
+Training mixes in background noise from MUSAN (Snyder, Chen and Povey, 2015,
+https://www.openslr.org/17/), released under CC BY 4.0. MUSAN audio is not
+part of this repository.

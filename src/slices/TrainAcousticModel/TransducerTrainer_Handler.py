@@ -75,6 +75,12 @@ def run_transducer(cmd: TransducerTrainCommand) -> str:
     random.seed(tr.seed)
     torch.manual_seed(tr.seed)
     tokenizer = SentencePieceTokenizer(cmd.tokenizer_model)
+    if tokenizer.vocab_size != get_config().model.vocab_size:
+        # Blank is id vocab_size, so a tokenizer of another size would shift it into the pieces.
+        raise ValueError(
+            f"{cmd.tokenizer_model} has {tokenizer.vocab_size} pieces, model.vocab_size is "
+            f"{get_config().model.vocab_size}: train it with scripts/train_tokenizer.py"
+        )
     model = TransducerModel(cmvn_path=_require_cmvn(cmd.cmvn_path)).to(device)
     train_loader, sampler, dev_sets = build_loaders(cmd, tokenizer)
     probe = next(iter(dev_sets[-1].loader))
@@ -200,6 +206,7 @@ def run_transducer(cmd: TransducerTrainCommand) -> str:
                         "loss": terms.total,
                         "rnnt": terms.rnnt,
                         "ctc": terms.ctc,
+                        "inter_ctc": terms.inter_ctc,
                         "band_scale": terms.band_scale,
                         "band_infeasible": terms.band_infeasible,
                         "grad_norm_guarded": norms[0],
@@ -214,7 +221,8 @@ def run_transducer(cmd: TransducerTrainCommand) -> str:
                     eta = timedelta(seconds=int((cmd.total_steps - step) / its)) if its else "-"
                     log.info(
                         f"step {step:>7,}/{cmd.total_steps:,} │ loss {logged['loss']:6.3f} "
-                        f"(rnnt {logged['rnnt']:5.2f} ctc {logged['ctc']:5.2f}) │ "
+                        f"(rnnt {logged['rnnt']:5.2f} ctc {logged['ctc']:5.2f} "
+                        f"inter {logged['inter_ctc']:5.2f}) │ "
                         f"chunk {chunk} left {left} │ "
                         f"lr {logged['lr']:.2e} │ {its:5.2f} it/s │ eta {eta}"
                     )

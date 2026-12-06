@@ -8,6 +8,8 @@ class FeatureBatch:
     feature_lengths: torch.Tensor  # [B] long
     tokens: torch.Tensor  # [B, Umax] long
     token_lengths: torch.Tensor  # [B] long
+    # [B, Tmax, N_MELS] raw log-mel background crops (NoiseBank), mixed on the GPU; None = clean.
+    noise: torch.Tensor | None = None
 
     def pin_memory(self) -> "FeatureBatch":
         # The DataLoader's pin_memory worker only walks tensors, mappings and (named)tuples; a
@@ -20,4 +22,5 @@ class FeatureBatch:
             self.feature_lengths.pin_memory(),
             self.tokens.pin_memory(),
             self.token_lengths.pin_memory(),
+            None if self.noise is None else self.noise.pin_memory(),
         )

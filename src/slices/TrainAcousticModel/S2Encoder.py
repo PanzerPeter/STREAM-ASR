@@ -6,7 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.shared_kernel.Config_Adapter import get_config
-from src.shared_kernel.MaskUtils import make_chunk_mask, make_pad_mask
+from src.shared_kernel.MaskUtils import make_chunk_mask, make_future_mask, make_pad_mask
 from src.slices.TrainAcousticModel.DwSepSubsampling import FRONTEND_STRIDE, DwSepSubsampling
 from src.slices.TrainAcousticModel.FusedBranchBlock import (
     FusedBranchBlock,
@@ -38,6 +38,25 @@ class _Stack(nn.Module):
         return cast(list[FusedBranchBlock], list(self.blocks))
 
 
+class SelfConditionedCtc(nn.Module):
+    """Intermediate CTC head on S1's exit whose posteriors are fed back into the stream
+    (self-conditioned CTC, Nozaki and Komatsu 2021): s1 + cond(softmax(out(rms_norm(s1)))).
+
+    S1 runs at 12.5 Hz, the memory's rate, so the head takes the final CTC's lengths. Each reader of
+    the conditioned s1 (S2's entry, S3's skip) renormalises, so `cond`'s scale sets a mix, never an
+    amplitude (§5). The module name holds `ctc_head`, which keeps both matrices on AdamW with the
+    other vocab-width tables (Optimizer_Adapter)."""
+
+    def __init__(self, dim: int, vocab: int) -> None:
+        super().__init__()
+        self.out = nn.Linear(dim, vocab)
+        self.cond = nn.Linear(vocab, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits = self.out(rms_norm(x))
+        return logits, x + self.cond(logits.float().softmax(dim=-1))
+
+
 class S2Encoder(nn.Module):
     """Raw log-mel -> CMVN -> DwSepSubsampling (25 Hz) -> S0 -> pool -> S1 -> pool -> S2 ->
     upsample + skip(S1) -> S3 -> rms_norm = memory at 12.5 Hz (MODEL_ARCHITECTURE.md §4.1). With
@@ -58,6 +77,13 @@ class S2Encoder(nn.Module):
         d_in = [dims[0], dims[0], dims[1], dims[2]]
         self.stacks = nn.ModuleList([_Stack(d_in[i], dims[i], m.stack_blocks[i]) for i in range(4)])
         self.output_dim = dims[3]
+        self.conv_future = m.conv_future
+        # Created after the stacks, so the stacks draw the same init as without it.
+        self.inter_ctc_head = (
+            SelfConditionedCtc(dims[1], m.logits_width)
+            if get_config().transducer.inter_ctc_loss_scale > 0
+            else None
+        )
         # 25 Hz frames per output frame: the memory is S3's, at 12.5 Hz.
         self.out_div = _RATE_DIV[3]
         self.last_exit_rms: list[torch.Tensor] = []
@@ -110,8 +136,9 @@ class S2Encoder(nn.Module):
         lengths: torch.Tensor,
         chunk_size: int = 0,
         left_context: int = -1,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """[B, T, 80] raw log-mel, [B] mel lengths -> (memory [B, T_out, d], out_lengths [B])."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """[B, T, 80] raw log-mel, [B] mel lengths -> (memory [B, T_out, d], out_lengths [B],
+        intermediate CTC logits [B, T_out, V + 1] at S1's exit, or None without that head)."""
         self.check_window(chunk_size, left_context)
         pad = -features.shape[1] % _TOTAL_STRIDE
         features = F.pad(features, (0, 0, 0, pad))
@@ -126,18 +153,22 @@ class S2Encoder(nn.Module):
                 x.shape[1], chunk_size // rate, _per_rate(left_context, rate), x.device
             )
             mask = attention_mask(key_valid, key_valid, window)
+            fut = make_future_mask(n, x.shape[1], chunk_size // rate, self.conv_future)
             for block in stack.block_list():
-                x = block(x, mask)
+                x = block(x, mask, fut)
             return x
 
         s = self.stack_list()
         s0 = run(s[0], _enter(s[0].proj(x)), 1)
         s1 = run(s[1], _enter(s[1].proj(_pool(s0))), 2)
+        inter = None
+        if self.inter_ctc_head is not None:
+            inter, s1 = self.inter_ctc_head(s1)
         s2 = run(s[2], _enter(s[2].proj(_pool(s1))), 4)
         deep = _upsample(s[3].proj(s2), s1.shape[1])
         s3 = run(s[3], _enter(deep + s1), 2)
         self._record([s0, s1, s2, s3], deep.pow(2).mean().sqrt() / s1.pow(2).mean().sqrt())
-        return rms_norm(s3), self.output_lengths(lengths)
+        return rms_norm(s3), self.output_lengths(lengths), inter
 
     def init_stream(
         self, batch_size: int, left_context: int, device: torch.device | None = None
@@ -191,14 +222,20 @@ class S2Encoder(nn.Module):
             nonlocal i
             key_valid = valid25[:, ::rate]
             left = _per_rate(cache.left_context, rate)
+            # The chunk is the whole window ahead: its real frames are all the conv may read.
+            fut = make_future_mask(key_valid.sum(1), x.shape[1], 0, self.conv_future)
             for block in stack.block_list():
-                x, cache.blocks[i] = block.streaming_forward(x, cache.blocks[i], key_valid, left)
+                x, cache.blocks[i] = block.streaming_forward(
+                    x, cache.blocks[i], key_valid, left, fut
+                )
                 i += 1
             return x
 
         s = self.stack_list()
         s0 = run(s[0], _enter(s[0].proj(x)), 1)
         s1 = run(s[1], _enter(s[1].proj(_pool(s0))), 2)
+        if self.inter_ctc_head is not None:
+            s1 = self.inter_ctc_head(s1)[1]
         s2 = run(s[2], _enter(s[2].proj(_pool(s1))), 4)
         out = run(s[3], _enter(_upsample(s[3].proj(s2), s1.shape[1]) + s1), 2)
         return rms_norm(out), cache

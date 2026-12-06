@@ -1,7 +1,20 @@
-# One decode pass over a manifest, and the stage -> decode-feature table it is configured from.
+# The quality pass's worker side: decode a shard of utterances in both modes, and the stage ->
+# decode-feature table the whole slice is configured from.
 #
-# Lives apart from evaluate.py because a pass is what gets shipped to a worker PROCESS, and spawn
+# Lives apart from evaluate.py because a shard is what gets shipped to a worker PROCESS, and spawn
 # has to import the entry point by name.
+#
+# One decode per utterance and mode serves every ablation stage. The stages differ only in which
+# search runs and how its n-best is ranked, so a shard returns, per mode, the greedy hypothesis and
+# the beam n-best with its acoustic, LM and internal-LM terms kept apart; the parent picks each
+# stage's row from those by the same ranking it tunes the weights with. Per mode that is one encoder
+# pass instead of one per stage, and one beam search where `beam` and `beam_lm` used to run two.
+#
+# Streaming memory comes from TransducerModel.decode_window: the batched forward under the
+# streaming chunk mask with the completed final chunk and the kept tail, which equals the chunk
+# loop (test_streaming_decode_equals_the_batched_decode_window) at a fraction of its launches. The
+# serial timing pass still runs the real chunk loop, and the driver checks its hypotheses against
+# these on the same utterances.
 #
 # Why processes and not threads: a decode is bounded by the Python bookkeeping of the RNN-T beam
 # (recombination, candidate tuples, per-symbol host sync), not by the GPU, and the GIL serialises
@@ -10,28 +23,26 @@
 #   threads   1 -> 6 workers:  100.7 s -> 89.5 s  (1.1x), GPU pinned at ~30 %
 #   processes 1 -> 6 workers:   96.0 s -> 53.5 s  (1.8x), GPU 31 % -> 85 %, VRAM 2.4 -> 5.3 GB
 #
-# Threads buy nothing; a process has its own interpreter, so the passes genuinely overlap. Returns
+# Threads buy nothing; a process has its own interpreter, so the decodes genuinely overlap. Returns
 # flatten past 3-4 workers (GPU already ~85 %), and the price is a CUDA context plus a model copy
-# per worker -- which is why the worker count is bounded by VRAM, not by cores.
+# per worker, which is why the worker count is bounded by VRAM, not by cores.
+import signal
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
-from src.shared_kernel.AudioIO_Adapter import load_manifest
 from src.shared_kernel.Checkpoint_Adapter import load_checkpoint
+from src.shared_kernel.Config_Adapter import get_config
+from src.shared_kernel.LogMel_Transform import compute_log_mel
 from src.shared_kernel.Tokenizer_Adapter import SentencePieceTokenizer
-from src.slices.TrainAcousticModel.TransducerModel import TransducerModel
-from src.slices.Decode.StreamingDecode_Command import StreamingDecode_Command
 from src.slices.Decode.StreamingDecode_Response import NbestEntry
 from src.slices.Decode.StreamingDecoder_Handler import StreamingDecoder_Handler
-from src.slices.Evaluate.EvaluateCorpus_Command import EvaluateCorpus_Command
-from src.slices.Evaluate.EvaluateCorpus_Handler import EvaluateCorpus_Handler, subsample
-from src.slices.Evaluate.EvaluateCorpus_Response import EvaluateCorpus_Response
-from src.slices.Evaluate.Progress import Progress
-from src.slices.Evaluate.WordTiming import emission_latencies, reference_word_ends
+from src.slices.Evaluate.EvaluateCorpus_Handler import prefetch_audio
+from src.slices.Evaluate.WordTiming import reference_word_ends
+from src.slices.TrainAcousticModel.TransducerModel import TransducerModel
 
-# Per-utterance rescore state a tuning pass returns: (reference, acoustic n-best with its terms).
-RescoreCache = list[tuple[str, list[NbestEntry]]]
+MODES = ("offline", "streaming")
 
 
 @dataclass(frozen=True)
@@ -54,37 +65,57 @@ def stage_uses_lm(stage: str) -> bool:
     return STAGES[stage].fuse_lm
 
 
+def stage_search(stage: str) -> str:
+    # Which of a shard's two searches a stage reads its hypothesis from.
+    return "greedy" if STAGES[stage].beam_size == 1 else "beam"
+
+
 @dataclass(frozen=True)
-class DecodePassJob:
-    # Everything a worker process needs to reconstruct the pass from nothing: models are rebuilt in
-    # the child, never pickled across.
-    kind: str  # "score" (WER/CER table row) | "nbest" (cached n-best for the weight sweep)
+class ShardJob:
+    # Everything a worker process needs to decode its rows from nothing: models are rebuilt in the
+    # child, never pickled across.
     checkpoint: str
     tokenizer: str
-    stage: str
-    mode: str
-    manifest: str
-    limit: int | None
-    lm_weight: float
-    ilm_weight: float
-    length_bonus: float
-    measure_timing: bool
-    label: str
+    rows: list[dict[str, Any]]
+    greedy: bool  # run the greedy search (the greedy_transducer stage)
+    beam: bool  # run the full beam (the beam and beam_lm stages, and weight tuning)
+    lm: bool  # attach raw external-LM and internal-LM terms to the beam n-best
+    latency: bool  # forced-align the reference for the emission-latency probe
 
 
-# Per-process caches: a worker that handles two jobs must not reload a 220 MB checkpoint or the
-# LM to do it, and the parent reuses the same entries for its serial timing pass.
+@dataclass(frozen=True)
+class UttDecode:
+    ref: str
+    audio_filepath: str
+    audio_s: float
+    # (search, mode) -> n-best, best acoustic first; search is "greedy" (one entry) or "beam".
+    hyps: dict[tuple[str, str], list[NbestEntry]]
+    # Reference word ends from a CTC forced alignment over the offline memory; None when not
+    # probed or infeasible.
+    ref_ends: list[float] | None
+
+
+def worker_init() -> None:
+    # Ctrl-C reaches the whole process group. The parent cancels the pool; workers that also raised
+    # would only bury its one traceback under one per process.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+# Per-process caches: a worker decodes many shards and must not reload a 250 MB checkpoint or the
+# LM for each, and the parent reuses the model for its serial timing pass.
 _MODELS: dict[tuple[str, str], tuple[TransducerModel, SentencePieceTokenizer]] = {}
-_DECODERS: dict[tuple[str, str, str, float, float, float], StreamingDecoder_Handler] = {}
+_SEARCHERS: dict[tuple[str, str, bool], dict[str, StreamingDecoder_Handler]] = {}
 
 
-def _model_and_tok(job: DecodePassJob) -> tuple[TransducerModel, SentencePieceTokenizer]:
-    key = (job.checkpoint, job.tokenizer)
+def model_and_tok(
+    checkpoint: str, tokenizer: str
+) -> tuple[TransducerModel, SentencePieceTokenizer]:
+    key = (checkpoint, tokenizer)
     if key not in _MODELS:
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model = TransducerModel()
-        load_checkpoint(job.checkpoint, model)
-        _MODELS[key] = (model.to(device).eval(), SentencePieceTokenizer(job.tokenizer))
+        load_checkpoint(checkpoint, model)
+        _MODELS[key] = (model.to(device).eval(), SentencePieceTokenizer(tokenizer))
     return _MODELS[key]
 
 
@@ -96,9 +127,9 @@ def build_decoder(
     ilm_weight: float,
     length_bonus: float,
 ) -> StreamingDecoder_Handler:
-    # The decoder loads the LM only when the stage's fuse_lm gate is set AND lm_weight > 0, so
-    # non-LM stages (and alpha == 0) pay no LM cost; that same gate zeroes beta, keeping the
-    # acoustic-only stages byte-identical to a run without ILME.
+    # The live decoder of one stage, for the timing pass. It loads the LM only when the stage's
+    # fuse_lm gate is set AND lm_weight > 0, so non-LM stages (and alpha == 0) pay no LM cost; that
+    # same gate zeroes beta, keeping the acoustic-only stages identical to a run without ILME.
     f = STAGES[stage]
     return StreamingDecoder_Handler(
         model,
@@ -111,74 +142,52 @@ def build_decoder(
     )
 
 
-def _decoder_for(job: DecodePassJob) -> StreamingDecoder_Handler:
-    key = (
-        job.checkpoint,
-        job.tokenizer,
-        job.stage,
-        job.lm_weight,
-        job.ilm_weight,
-        job.length_bonus,
-    )
-    if key not in _DECODERS:
-        model, tok = _model_and_tok(job)
-        _DECODERS[key] = build_decoder(
-            model, tok, job.stage, job.lm_weight, job.ilm_weight, job.length_bonus
-        )
-    return _DECODERS[key]
+def _searchers(job: ShardJob) -> dict[str, StreamingDecoder_Handler]:
+    key = (job.checkpoint, job.tokenizer, job.lm)
+    if key not in _SEARCHERS:
+        model, tok = model_and_tok(job.checkpoint, job.tokenizer)
+        # lm_weight=1.0 only makes the beam decoder BUILD its LM: nbest_terms returns raw,
+        # unweighted terms, so this weight never enters a score.
+        _SEARCHERS[key] = {
+            "greedy": StreamingDecoder_Handler(model, tok, beam_size=1, fuse_lm=False),
+            "beam": StreamingDecoder_Handler(
+                model, tok, fuse_lm=job.lm, lm_weight=1.0 if job.lm else 0.0
+            ),
+        }
+    return _SEARCHERS[key]
 
 
-def _latency_probe(decoder: StreamingDecoder_Handler, tok: SentencePieceTokenizer):
-    def probe(wave: torch.Tensor, ref: str, resp) -> list[float]:
-        ends = reference_word_ends(decoder.model, tok, wave, ref, decoder.frame_s)
-        if ends is None:
-            return []
-        return emission_latencies(ref, resp.text, ends, resp.token_ids, resp.token_emit_s, tok)
-
-    return probe
+def _memory(model: TransducerModel, feats: torch.Tensor, streaming: bool) -> torch.Tensor:
+    d = get_config().decode
+    lengths = torch.tensor([feats.shape[1]], device=feats.device)
+    chunk = d.chunk_size if streaming else 0
+    memory, keep = model.decode_window(feats, lengths, chunk, d.left_context, d.tail_chunks)
+    return memory[:, : int(keep[0])]
 
 
-def _score(job: DecodePassJob, decoder: StreamingDecoder_Handler) -> EvaluateCorpus_Response:
-    # The latency probe runs an offline encoder pass for the forced alignment, so it stays out of
-    # the serial timing pass, whose RTF must be the decoder's alone.
-    probe = None
-    if job.mode == "streaming" and not job.measure_timing:
-        probe = _latency_probe(decoder, _model_and_tok(job)[1])
-    return EvaluateCorpus_Handler(decoder, label=job.label, latency_probe=probe).run(
-        EvaluateCorpus_Command(
-            manifest_path=job.manifest,
-            mode=job.mode,
-            ablation_stage=job.stage,
-            limit=job.limit,
-            measure_timing=job.measure_timing,
-        )
-    )
-
-
-def _nbest(job: DecodePassJob, decoder: StreamingDecoder_Handler) -> RescoreCache:
-    # Acoustic n-best with the external-LM and internal-LM sequence terms kept apart, so the caller
-    # can rank at any (alpha, beta) without decoding again.
-    rows = subsample(load_manifest(job.manifest), job.limit)
-    prog = Progress(job.label, len(rows))
-    cache: RescoreCache = []
-    for i, r in enumerate(rows, 1):
-        cache.append(
-            (
-                r["text"],
-                decoder.nbest_for_rescore(
-                    StreamingDecode_Command(
-                        audio_path=r["audio_filepath"], streaming=job.mode == "streaming"
-                    )
-                ),
-            )
-        )
-        prog.tick(i)
-    prog.done()
-    return cache
-
-
-def run_job(job: DecodePassJob) -> EvaluateCorpus_Response | RescoreCache:
+def run_shard(job: ShardJob) -> list[UttDecode]:
     # Process entry point. no_grad is thread-local, so it is entered here rather than by the caller.
     with torch.no_grad():
-        decoder = _decoder_for(job)
-        return _score(job, decoder) if job.kind == "score" else _nbest(job, decoder)
+        model, tok = model_and_tok(job.checkpoint, job.tokenizer)
+        searchers = _searchers(job)
+        wanted = [s for s, on in (("greedy", job.greedy), ("beam", job.beam)) if on]
+        device = model.ctc_head.weight.device
+        sr = get_config().audio.sample_rate
+        out: list[UttDecode] = []
+        for row, wave in prefetch_audio(job.rows):
+            feats = compute_log_mel(wave).unsqueeze(0).to(device)
+            hyps: dict[tuple[str, str], list[NbestEntry]] = {}
+            ref_ends = None
+            for mode in MODES:
+                streaming = mode == "streaming"
+                memory = _memory(model, feats, streaming)
+                if job.latency and not streaming:
+                    # The emission-latency reference is the model's own offline CTC alignment.
+                    frame_s = searchers["greedy"].frame_s
+                    ref_ends = reference_word_ends(model, tok, memory, row["text"], frame_s)
+                for search in wanted:
+                    hyps[(search, mode)] = searchers[search].nbest_terms(memory, streaming)
+            out.append(
+                UttDecode(row["text"], row["audio_filepath"], wave.shape[0] / sr, hyps, ref_ends)
+            )
+        return out

@@ -32,3 +32,17 @@ def test_left_window_is_anchored_at_the_chunk_start():
     assert m is not None
     expected = [False, False, True, True, True, True, False, False]
     assert m[4].tolist() == expected and m[5].tolist() == expected
+
+
+def test_future_mask_stops_at_the_chunk_edge_and_the_length():
+    from src.shared_kernel.MaskUtils import make_future_mask
+
+    assert make_future_mask(torch.tensor([6]), 6, 4, 0) is None
+    m = make_future_mask(torch.tensor([6]), 8, 4, 2)[0]  # [T, taps]: may t read t+1, t+2?
+    # chunk [0..3]: frame 2 reads 3 but not 4; frame 3 reads nothing; chunk [4..7] ends at length 6
+    assert m.tolist() == [
+        [True, True], [True, True], [True, False], [False, False],
+        [True, False], [False, False], [False, False], [False, False],
+    ]  # fmt: skip
+    full = make_future_mask(torch.tensor([6]), 8, 0, 2)[0]
+    assert full[3].tolist() == [True, True] and full[4].tolist() == [True, False]

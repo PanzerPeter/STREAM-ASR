@@ -6,3 +6,11 @@ specaug_freq_width: 27
 specaug_time_ratio: 0.05
 specaug_max_time_masks: 25
 specaug_max_time_fraction: 0.375
+# Background noise (NoiseMixBatch): MUSAN music, noise and babble mixed into raw log-mel for a
+# noise_prob share of training rows at an SNR uniform in noise_snr_db, before SpecAugment.
+# icefall's LibriSpeech setting. The crops come from the noise manifest's mel cache (COMMANDS.md).
+# noise_prob 0 = off, and the cache is then never opened.
+noise_prob: 0.5
+noise_snr_db: [10.0, 20.0]
+noise_manifest: data/manifests/musan.jsonl
+noise_cache_split: musan

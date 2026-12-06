@@ -7,30 +7,34 @@ errors sit (first-2 / middle / last-2 word error and deletion rates) and, in str
 emission latency against a CTC forced alignment of the reference (`MODEL_ARCHITECTURE.md` §8.3).
 
 ## Entry Point
-- Type: CLI (`evaluate.py` → `EvaluateCorpus_Handler`; GPU, user-run)
-- Input: `EvaluateCorpus_Command` (`--clean` / `--other` / `--cv` and the caps/grid/weight
-  overrides)
-- Output: `EvaluateCorpus_Response`; side effect: `runs/eval/report-{split}.json`
+- Type: CLI (`evaluate.py`; GPU, user-run): `--clean` / `--other` / `--cv` and the
+  caps/grid/weight overrides. The quality pass runs `DecodePass.run_shard(ShardJob) ->
+  list[UttDecode]` in worker processes; the serial timing pass runs `EvaluateCorpus_Handler`.
+- Input: `EvaluateCorpus_Command` (one timing configuration: rows, mode, stage)
+- Output: `EvaluateCorpus_Response` (one table row); side effect: `runs/eval/report-{split}.json`
 
 ## Data Ownership
 - Consumes artifacts: `data/manifests/*.jsonl`, `data/checkpoints/transducer_avg.pt`,
-  `data/checkpoints/lm_best.pt`, `data/tokenizer/bpe500.model`, `data/tokenizer/lm8k.model`.
+  `data/checkpoints/lm_best.pt`, `data/tokenizer/bpe1024.model`, `data/tokenizer/lm8k.model`.
 - Produces artifact: `runs/eval/report-{split}.json` (`EvalConfig.report_path`), one row per
   stage × mode, each carrying the raw `num_word_errors`/`num_ref_words` counts behind its rate so two
   runs can be compared for significance without re-decoding, plus full provenance (split,
   checkpoint, both tokenizers and the LM by path and SHA-256, beam size, per-mode weights, the whole
-  dev sweep, and how timing was measured). The digests matter because every run writes the same
-  file names: a path in an old report can point at a newer model.
+  dev sweep, and how timing was measured), the parity mismatches (none on a sound run) and the
+  wall clock per phase. The digests matter because every run writes the same file names: a path in
+  an old report can point at a newer model.
 
 ## Shared Kernel
 - `Config_Adapter.get_config().eval`: ablation stages, report path, workers, RTF probe size.
 - `Tokenizer_Adapter`, `AudioIO_Adapter`: manifest reading and waveform prefetch.
 
 ## Notes
-The slice reuses the Decode slice's `StreamingDecoder_Handler` per utterance. The model definitions
-are the artifact contract, and no trainer internals are imported. `Metrics.word_errors/char_errors`
-return raw counts (the summed-counts identity with `corpus_wer`/`corpus_cer` is test-locked), and
-`EvaluateCorpus_Handler` aggregates over the manifest and drives the heartbeat in `Progress.py`.
+The slice reuses the Decode slice's `StreamingDecoder_Handler`: `nbest_terms(memory, streaming)` in
+the quality pass, `decode_waveform` in the timing pass. The model definitions are the artifact
+contract (`TransducerModel.decode_window` included), and no trainer internals are imported.
+`Metrics.word_errors/char_errors` return raw counts (the summed-counts identity with
+`corpus_wer`/`corpus_cer` is test-locked), `Tally` sums them per stage × mode, and only the parent
+process logs (`Progress.py`, through the project's loguru format), so lines never interleave.
 
 **Edges and emission latency** (`WordTiming.py`). `EdgeCounts` reads jiwer's word alignment per
 utterance. Emission latency is, per correctly recognised word, the audio time its first token was
@@ -38,9 +42,8 @@ shown (the end of the chunk its emission frame belongs to, from `StreamingDecode
 .token_emit_s`) minus that word's end in `torchaudio.functional.forced_align` over the model's own
 offline CTC posteriors. The reference is the scored model's own alignment, so the number is the
 transducer's lag behind its own CTC head: it compares decode settings of one model, never two
-models. It costs one extra offline encoder pass, so `DecodePass` attaches the probe
-to streaming QUALITY passes only, never to the serial timing pass whose RTF must be the decoder's
-alone.
+models. The alignment reads the offline memory the quality pass already computed, once per
+utterance, and never runs in the serial timing pass, whose RTF must be the decoder's alone.
 
 **Split selection.** `--clean` / `--other` / `--cv`, exactly one, with no default. A split is an acoustic
 condition rather than a file, so each one binds all three paths together:
@@ -55,19 +58,31 @@ Binding them removes three ways to publish a wrong number: weights tuned on the 
 condition, a test-other table overwriting the test-clean report, and a WER whose split you have to
 reconstruct from a filename.
 
-**Ablation.** `evaluate.py` centralizes the stage → decode-feature mapping and runs each stage ×
-{offline, streaming}. Stages are cumulative:
+**Ablation.** Stages are cumulative and each runs offline and streaming:
 
 | Stage | Decode features |
 |---|---|
 | `greedy_transducer` | beam_size 1, no LM |
-| `beam` | full beam search, no LM |
-| `beam_lm` | + LM n-best rescoring (`fuse_lm=True`): re-rank the acoustic beam by `acoustic + alpha·lm_seq - beta·ilm_seq` |
+| `beam` | full beam search, no LM (length bonus only) |
+| `beam_lm` | + LM n-best rescoring: re-rank the acoustic beam by `acoustic + alpha·lm - beta·ilm + lb·len` |
 
-**Two passes: quality, then timing.** *Quality* decodes every stage × mode concurrently over the
-full manifest, in worker processes (`eval.workers`, default 4). A single decode leaves the GPU
-~70 % idle, but the idle is Python: the beam's recombination and per-symbol host sync are what it
-waits on, and the GIL serialises exactly that. Measured over 6 passes × 40 utterances on the 5070:
+**Phases: tune, quality, timing.** *Tune* and *quality* share one pool of worker processes
+(`eval.workers`, default 4) that keep their model and LM between the two. Utterances, not
+configurations, are split across the workers, in 16-utterance shards, so every worker stays busy
+until the last shard whatever the stage list. Each utterance is decoded ONCE per mode: one encoder
+pass, the greedy search, and one beam search whose n-best keeps its acoustic, LM and internal-LM
+terms apart (`StreamingDecoder_Handler.nbest_terms`). Every stage's row is then picked from that
+decode by `_pick_index`, the one ranking rule the dev sweep also uses, so a stage costs a ranking
+rather than a pass. `beam` and `beam_lm` used to run the same beam search twice.
+
+Streaming memory in the quality pass is `TransducerModel.decode_window`: one batched forward under the
+streaming chunk mask, with the final chunk completed and the tail kept. It equals the chunk loop to
+fp32 round-off (`test_streaming_decode_equals_the_batched_decode_window`) at a fraction of its kernel
+launches; the chunk loop made streaming greedy ~10x slower than offline (RTF 0.030 vs 0.003).
+
+A single decode leaves the GPU ~70 % idle, and the idle is Python: the beam's recombination and
+per-symbol host sync are what it waits on, and the GIL serialises exactly that. Measured over 6
+passes × 40 utterances on the 5070:
 
 | Workers | Threads | Processes |
 |---|---|---|
@@ -77,11 +92,20 @@ waits on, and the GIL serialises exactly that. Measured over 6 passes × 40 utte
 Threads buy nothing here, processes do, and the gain flattens past 3 or 4 workers because the GPU is
 already at ~85 %. Each worker rebuilds its own model from the checkpoint and shares nothing but the
 read-only file, which is why the ceiling is VRAM rather than cores. The parent process holds no
-model at all until the timing pass.
+model until the timing pass, and the pool closes before it.
 
-*Timing* then re-runs the same configurations alone and serially over `eval.rtf_probe_utts` (200)
-evenly strided utterances. RTF, first-partial latency and finalize cost mean nothing under
-contention, so they are measured only here and are `null` when the probe is off (`--rtf-probe 0`).
+*Timing* then re-runs every stage × mode alone and serially through the LIVE decoder (real chunk
+loop, real rescorer) over `eval.rtf_probe_utts` (200) evenly strided test utterances, after one
+untimed warm-up decode per configuration (CUDA loads kernels lazily, and that second would land on
+whichever configuration is timed first). RTF, first-partial latency and finalize cost mean nothing
+under contention, so they are measured only here and are `null` when the probe is off
+(`--rtf-probe 0`).
+
+**Parity.** The timing pass's error counts on its 200 utterances are compared with the quality
+pass's on the same utterances, per configuration. Offline runs identical code on both sides, so any
+gap there is a bug; streaming compares the batched window against the chunk loop, where fp32
+round-off can at most flip a rare near-tie. A mismatch prints a warning and lands in the report's
+`timing.parity_mismatches`.
 
 Reported timing is deliberately literal:
 
@@ -100,15 +124,17 @@ chapters.
 
 **Rescoring weights.** Tuning runs automatically whenever a stage uses the LM, unless `--no-tune` or
 an explicit `--lm-weight`/`--ilm-weight`/`--length-bonus` is given (unset ones fall back to
-`decode.yaml`). Dev is decoded once per mode acoustic-only. Each
+`decode.yaml`). Dev is decoded once per mode. Each
 utterance's n-best is cached with its `(acoustic, LM-sequence, internal-LM-sequence)` terms kept
 apart, and the whole `--lm-grid` × `--ilm-grid` × `--lb-grid` is then swept over that cache for free, since
 neither weight moves the acoustic beam and so no grid point costs another decode. Alignment is done
 once per hypothesis too, so a grid point is an argmax plus a table lookup.
 
 Offline and streaming get their own (α, β): streaming's acoustic scores are weaker, and the weight
-that best offsets them is not the offline one. The ranking expression must match the live decoder's
-(`StreamingDecoder_Handler._search_rescore`) so the weights chosen here are the weights used there.
+that best offsets them is not the offline one. The ranking (`_pick_index`) must match the live
+decoder's (`StreamingDecoder_Handler._search_rescore`) so the weights chosen here are the weights used
+there: `test_quality_pass_pick_equals_the_live_rescorer` locks it, and the parity check re-proves it
+on every run.
 
 Tuning also prints the n-best oracle WER: the corpus WER you would get by picking, per utterance,
 the lowest-error hypothesis the beam produced. It is the floor any rescoring can reach. A tuned WER

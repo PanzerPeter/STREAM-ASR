@@ -51,7 +51,7 @@ def test_every_stack_entry_and_the_memory_are_unit_rms():
     model = TransducerModel(cmvn_path=None).eval()
     with torch.no_grad():
         model.encoder.frontend.linear.weight.mul_(1000.0)
-        memory, _ = model.encoder(torch.randn(1, 160, 80), torch.tensor([160]))
+        memory, _, _ = model.encoder(torch.randn(1, 160, 80), torch.tensor([160]))
     rms = memory.pow(2).mean(-1).sqrt()
     assert torch.allclose(rms, torch.ones_like(rms), atol=1e-4)
     assert all(float(r) < 1 + 5 for r in model.encoder.last_exit_rms)  # <= 1 + sum of step betas
@@ -65,7 +65,7 @@ def test_memory_does_not_depend_on_the_batch_it_is_in():
     short, long = torch.randn(1, 203, 80), torch.randn(1, 480, 80)
     batch = torch.cat([torch.nn.functional.pad(short, (0, 0, 0, 277)), long])
     with torch.no_grad():
-        alone, n = model.encoder(short, torch.tensor([203]))
-        together, _ = model.encoder(batch, torch.tensor([203, 480]))
+        alone, n, _ = model.encoder(short, torch.tensor([203]))
+        together, _, _ = model.encoder(batch, torch.tensor([203, 480]))
     k = int(n[0])
     assert torch.allclose(alone[0, :k], together[0, :k], atol=1e-4)

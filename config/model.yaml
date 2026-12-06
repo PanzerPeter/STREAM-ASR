@@ -9,9 +9,16 @@ stack_dims: [320, 512, 640, 512]
 stack_blocks: [4, 8, 0, 8]
 head_dim: 64                 # heads = d / head_dim in every block
 conv_kernel_size: 15         # depthwise causal conv on the conv-gated MLP's hidden width
+# Future taps of that conv (DCConv, arXiv 2304.09325): they read frames ahead only inside the
+# current attention chunk and the real frames, so streaming adds no latency. 0 = causal only.
+conv_future: 0
 # beta = floor + (1 - floor) * sigmoid(b), per channel. The floor keeps a gate off an absorbing 0;
 # b starts at -1.0, i.e. beta_0 = 0.30 (§4.3).
 gate_floor: 0.05
 gate_init: -1.0
 rope_base: 10000.0
-vocab_size: 500
+# SentencePiece unigram over train + cv-train transcripts; blank is appended as id vocab_size.
+# 1024 pieces at the 12.5 Hz output (NVIDIA's pairing for 80 ms frames). MEASURED against 500:
+# train_sp2 5.41 -> 4.61 tokens/s, max U/T 0.943 -> 0.857, smallest CTC slack 2 -> 5 frames.
+vocab_size: 1024
+tokenizer: data/tokenizer/bpe1024.model

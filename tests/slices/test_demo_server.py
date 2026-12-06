@@ -116,3 +116,36 @@ def test_config_route_reports_an_absent_lm_as_null():
     handler.lm_scorer = None
     app = build_app(handler, "data/checkpoints/transducer_best.pt")
     assert json.loads(_endpoint(app, "/config")().body)["lm"] is None
+
+
+def _wav(seconds):
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(int(16000 * seconds), dtype="float32"), 16000, format="WAV")
+    return _StubUpload(buf.getvalue())
+
+
+def test_transcribe_auto_mode_streams_long_audio_and_lm_switch_picks_handler():
+    # Full context past the training lengths is out of distribution and quadratic in memory, so
+    # "auto" must hand long audio to the bounded streaming pass; lm=False selects the acoustic twin.
+    from src.slices.Demo.DemoServer_Handler import OFFLINE_MAX_S
+
+    calls = []
+
+    class _Recording(_StubHandler):
+        def __init__(self, name):
+            self.name = name
+
+        def decode_waveform(self, wave, streaming):
+            calls.append((self.name, streaming))
+            return super().decode_waveform(wave, streaming)
+
+    app = build_app(_Recording("lm"), "transducer_avg.pt", _Recording("acoustic"))
+    route = _endpoint(app, "/transcribe")
+    for upload, kwargs in [
+        (_wav(1), {}),
+        (_wav(OFFLINE_MAX_S + 1), {}),
+        (_wav(1), {"mode": "streaming", "lm": False}),
+    ]:
+        asyncio.run(route(upload, **kwargs))
+    assert calls == [("lm", False), ("lm", True), ("acoustic", True)]
+    assert asyncio.run(route(_wav(1), mode="bogus")).status_code == 400

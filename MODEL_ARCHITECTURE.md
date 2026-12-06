@@ -1,8 +1,9 @@
-# MODEL_ARCHITECTURE.md: STREAM ASR v2.5
+# MODEL_ARCHITECTURE.md: STREAM ASR v3.0
 
-What the v2.5 acoustic model computes, operator by operator, why each choice was made, and how it is
+What the STREAM ASR acoustic model computes, operator by operator, why each choice was made, and how it is
 trained, decoded and measured. `config/` holds the authoritative values; this document explains
-them. Numbers marked **MEASURED** were run on one RTX 5070 (torch 2.11, CUDA 12.8).
+them. §1 to §13 describe the v2.5 base design and its measurements; §14 lists the six changes
+that make v3.0 and its results. Numbers marked **MEASURED** were run on one RTX 5070 (torch 2.11, CUDA 12.8).
 
 Names used throughout: the encoder is the **S2 encoder**, its block the **FusedBranch block**, the
 transducer loss the **banded RNN-T**.
@@ -22,6 +23,7 @@ transducer loss the **banded RNN-T**.
 | [11](#11-invariants) | Rules that keep the design correct |
 | [12](#12-results) | Test-set results, timing, budget curve |
 | [13](#13-design-notes) | How the recipe was chosen, open directions, references |
+| [14](#14-v30-the-release-recipe-and-results) | v3.0: what changed from v2.5, and its results |
 
 ---
 
@@ -41,16 +43,18 @@ Voice 27.0 English (3,867 h after speed perturbation and trimming, §9.1):
 * **STREAM-LM** (52.5 M, own 8k tokenizer, separate slice, §8.4) rescores the beam's n-best with
   internal-LM estimation.
 
-Headline (test WER, beam 10 + LM + ILME, MEASURED, §12):
+Headline (test WER, beam 10 + LM + ILME, MEASURED; v3.0 §14.1, v2.5 §12):
 
-| | offline | streaming 320 ms |
-|---|---|---|
-| test-clean | **2.29 %** | **2.88 %** |
-| test-other | **5.46 %** | **7.19 %** |
-| cv-test | **13.42 %** | **16.80 %** |
+| | v3.0 offline | v3.0 streaming 320 ms | v2.5 offline | v2.5 streaming |
+|---|---|---|---|---|
+| test-clean | **2.17 %** | **2.59 %** | 2.29 % | 2.88 % |
+| test-other | **4.90 %** | **6.42 %** | 5.46 % | 7.19 % |
+| cv-test | **12.30 %** | **15.20 %** | 13.42 % | 16.80 % |
 
-Training: 1,200,000 loader batches (about 24 passes over the 3,867 h) in **35.7 h** on one RTX
-5070, peak 5.07 GiB allocated.
+v3.0 is 64.93 M parameters (BPE-1024 and the self-conditioned CTC head add 1.85 M, §14).
+
+Training: 1,200,000 loader batches (about 24 passes over the 3,867 h) in **35.7 h** (v2.5) and
+**37.8 h** (v3.0) on one RTX 5070, peak 5.07 / 5.90 GiB allocated.
 
 ---
 
@@ -463,7 +467,10 @@ Stages are cumulative (greedy → beam → beam + LM), each offline and streamin
   its own alignment, quantised to 80 ms frames. It tracks one model across decode settings; it is
   not comparable between two models.
 * RTF, first-partial latency and finalize cost, from a separate serial timing pass on 200 strided
-  utterances, because concurrent decoding makes timing meaningless.
+  utterances, because concurrent decoding makes timing meaningless. The timing pass runs the live
+  decoder (real chunk loop), while the quality pass decodes each utterance once per mode for every
+  stage, with streaming memory from the batched `decode_window`; their error counts on the shared
+  200 utterances are checked to agree.
 * The n-best oracle WER on dev: the floor any rescoring could reach.
 * Provenance: the transducer, both tokenizers and the LM by path and SHA-256, since every training
   run writes the same file names.
@@ -649,7 +656,8 @@ Everything is emitted from one host sync per `log_every`.
    raw log-mel on every path; `streaming_forward` ≡ `forward` with the same mask (`atol 1e-4`),
    tested. The left-context window is chunk-granular.
 4. `chunk_size` and `left_context` count 25 Hz frames and are multiples of 4.
-5. Blank is id 500, the last of 501 columns (CTC, transducer, internal-LM scorer).
+5. Blank is id `vocab_size` (500 in v2.5, 1024 in v3.0), the last column (CTC, transducer,
+   internal-LM scorer).
 6. The only constant written into raw log-mel is the per-bin CMVN mean.
 7. Banded RNN-T at `W' = U + 1` is bit-identical to the full loss; both carry a float64 gradcheck.
    The band is built with both repair passes and `train/band_infeasible` reads 0.
@@ -826,3 +834,64 @@ CTC-guided RNN-T lattice reduction (Wang et al. 2022, arXiv 2210.16481); Ar-RNN-
 al. 2021); label-looping decoding (Bataev et al. 2024, arXiv 2406.06220); ILME (Meng et al. 2021,
 arXiv 2011.01991); Dual-mode ASR (Yu et al., ICLR 2021); BEST-RQ (Chiu et al. 2022); SpecAugment
 (Park et al. 2019); LibriSpeech (Panayotov et al., ICASSP 2015).
+
+---
+
+## 14. v3.0: the release recipe and results
+
+§1 to §13 describe v2.5 as released and measured. v3.0 is the recipe in `config/`: v2.5 plus the
+changes below, run once for 1.2M batches. Each change sits behind one config key, and setting the v2.5 value
+restores v2.5's behaviour for that part. The evidence and the 240k proxy results behind them are in
+the research log (`../STREAM-ASR-research/next/ANALYSIS.md` §8 to §9).
+
+| change | key | why |
+|---|---|---|
+| peak LR ×0.354 | `optim.muon_lr` 3.54e-3, `adamw_lr` 2.65e-4 | v2.5's LR was chosen on 60k proxies and run for 1.2M. 240k proxies at ×0.5 (11.70 dev-other streaming greedy) and ×0.25 (11.91) put the optimum below ×0.5, so the full run goes one half-step further down |
+| NorMuon | `optim.muon_row_beta2` 0.95 | An orthogonalised update still has very unequal row norms. Each row is divided by the root of an EMA of its mean square (Li et al. 2025, arXiv 2510.05491), then the update is scaled back to plain Muon's Frobenius norm, so the step size and the tuned LR are unchanged |
+| BPE-1024 | `model.vocab_size`, `model.tokenizer` | train_sp2 5.41 → 4.61 tokens/s, max U/T at 12.5 Hz 0.943 → 0.857, smallest CTC slack 2 → 5 frames. Blank is id 1024, 1,025 logits (the joiner pads its readout to 1,032) |
+| self-conditioned CTC at S1 | `transducer.inter_ctc_loss_scale` 0.25 | A CTC head on `rms_norm(s1)` at 12.5 Hz (a legal CTC rate, unlike S2's 6.25 Hz). `s1 ← s1 + cond(softmax(logits))` feeds its posteriors to S2's entry and S3's skip (Nozaki and Komatsu 2021). Both readers renormalise, so §5 holds. 1.05 M parameters, both on AdamW |
+| MUSAN background noise | `augment.noise_prob` 0.5, `noise_snr_db` 10 to 20 | Mixed into raw log-mel before SpecAugment, exactly in the power domain: `logaddexp(x, n + log g)`, with `g` set by the ratio of mean mel power over the valid frames. icefall's LibriSpeech setting. Crops come from the MUSAN mel cache, tiled when short |
+| chunk conv look-ahead | `model.conv_future` 0, 7 to enable | Zero-initialised future taps beside the causal k = 15 conv. They read ahead only to the attention chunk's edge and the row's length (`make_future_mask`), so streaming ≡ batched holds and latency does not move (DCConv, Li et al. 2023). Off until its 240k screen (`dcconv-240k`) reads; it costs ~8 % step time as an unfused 7-tap loop |
+| branch points | 450k, 900k | 900k is this run's own decay start, kept so a longer budget can resume before the anneal |
+
+Totals at these settings: encoder 62.83 M, **64.93 M** in all (v2.5 63.08 M). The encoder returns
+`(memory, out_lengths, inter_logits)`. The trainer logs `train/inter_ctc`, and
+`total = rnnt + 0.5·ctc + 0.25·inter_ctc`, each per token.
+
+What this recipe does not know: none of NorMuon, BPE-1024, self-conditioned CTC or MUSAN was
+screened on its own, so the gain below belongs to the bundle and is not split between them.
+
+### 14.1 Results (MEASURED 2026-12-05/06)
+
+`transducer_avg.pt` (mean of the snapshots at 1,177.2k to 1,198.8k of the 1.2M run, 37.8 h, peak
+5.90 GiB, `band_loss_gap` 0.0000 at the end), the v2.5 STREAM-LM unchanged, beam 10, streaming at
+320 ms chunks with 5.12 s left context and one kept tail chunk. Rescoring weights tuned on the
+matching dev split, never on test. From `runs/eval/report-{clean,other,cv}.json`:
+
+| Decoding | clean offline | clean stream | other offline | other stream | cv offline | cv stream |
+|---|---|---|---|---|---|---|
+| greedy | 2.49 % | 3.31 % | 5.67 % | 7.87 % | 14.00 % | 17.95 % |
+| beam 10 | 2.49 % | 3.26 % | 5.54 % | 7.75 % | 13.59 % | 17.39 % |
+| beam 10 + LM + ILME | **2.17 %** | **2.59 %** | **4.90 %** | **6.42 %** | **12.30 %** | **15.20 %** |
+| CER, beam + LM | 0.69 % | 0.84 % | 2.06 % | 2.80 % | 6.38 % | 8.25 % |
+| change vs v2.5 (beam + LM) | −5 % | −10 % | −10 % | −11 % | −8 % | −10 % |
+
+| tuned (α, β, λ) | offline | streaming |
+|---|---|---|
+| clean | (0.5, 0.1, 0.25) | (0.6, 0.2, 0.25) |
+| other | (0.9, 0.3, 0.25) | (0.8, 0.3, 0.75) |
+| cv | (0.6, 0.5, 0.0) | (0.6, 0.2, 0.5) |
+
+* **The gain is acoustic.** The LM checkpoint is v2.5's, and greedy alone moved −12 / −13 % on
+  test-clean, −13 / −13 % on test-other and −11 / −11 % on cv-test (offline / streaming), more than the full pipeline did.
+* **Streaming gained most where it was weakest.** test-other first-2-word error, beam + LM
+  streaming: 10.0 → 9.2 %, middle 5.9 → 5.2 %, last-2 6.6 → 6.0 %. The first words are still the
+  largest structural streaming loss. cv-test, same stage: first-2 16.9 → 15.6 %, middle
+  14.0 → 12.7 %, last-2 17.0 → 15.5 %; the cv tail still loses most to deletions (4.5 %).
+* **Speed is unchanged**: RTF 0.017 to 0.018 offline and 0.045 to 0.049 streaming with the LM,
+  11 to 14 ms to first partial, 0.11 to 0.12 s to finalize, emission p50 / p90 0.08 / 0.24 s
+  (clean) and 0.08 / 0.32 s (other, cv). The serial live decode path matched the quality pass on all
+  six configurations.
+* **Training step**: 148.7 ms with the band on and 172.7 ms off at the profiler's batch, 0.113
+  s/step over the run (8.9 to 9.2 it/s).
+

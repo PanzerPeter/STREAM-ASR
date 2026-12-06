@@ -5,6 +5,7 @@ __pycache__/
 data/
 runs/
 release/**/*.safetensors
+release/**/*.part
 *.model
 !release/**/*.model
 *.vocab

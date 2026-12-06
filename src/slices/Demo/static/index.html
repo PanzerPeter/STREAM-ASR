@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>STREAM ASR: local demo</title>
+<title>STREAM ASR</title>
 <style>
   :root {
     --bg: #0f1117; --card: #191c24; --edge: #2a2f3a; --edge-hi: #3b4250;
@@ -108,13 +108,45 @@
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
   @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
   a { color: var(--accent); }
+
+  /* Decode controls: the LM switch and the file mode apply to the next request, no restart. */
+  .controls { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; margin: 0 0 22px;
+              font-size: 13px; color: var(--muted); }
+  .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+  .switch input { appearance: none; width: 34px; height: 20px; border-radius: 999px; margin: 0;
+                  background: var(--edge); position: relative; cursor: pointer; transition: background .15s; }
+  .switch input::after { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px;
+                         border-radius: 50%; background: var(--fg); transition: transform .15s; }
+  .switch input:checked { background: var(--accent-2); }
+  .switch input:checked::after { transform: translateX(14px); }
+  .switch input:disabled { opacity: .4; cursor: default; }
+  .seg { display: inline-flex; border: 1px solid var(--edge); border-radius: 8px; overflow: hidden; }
+  .seg label { padding: 5px 11px; cursor: pointer; }
+  .seg input { position: absolute; opacity: 0; pointer-events: none; }
+  .seg label:has(input:checked) { background: var(--edge); color: var(--fg); }
+  .seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .hint { color: var(--faint); font-size: 12px; }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--edge); border-radius: 4px;
+        padding: 1px 5px; color: var(--muted); }
 </style>
 </head>
 <body>
   <header>
-    <h1><span>STREAM</span> ASR: local demo</h1>
-    <p class="sub">S2 encoder + streaming RNN-T, LM-rescored · runs entirely on your machine</p>
+    <h1><span>STREAM</span> ASR</h1>
+    <p class="sub">English speech to text · streaming RNN-T, LM-rescored · runs entirely on your machine</p>
     <div id="cfg" class="cfg"></div>
+    <div class="controls">
+      <label class="switch" title="Re-rank the beam with the language model (more accurate, a little slower)">
+        <input id="lmOn" type="checkbox" checked /> Language model
+      </label>
+      <span>File mode</span>
+      <span class="seg" role="radiogroup" aria-label="File decode mode">
+        <label title="Offline up to the length limit, streaming beyond it"><input type="radio" name="mode" value="auto" checked />Auto</label>
+        <label title="Full context, best accuracy on short clips"><input type="radio" name="mode" value="offline" />Offline</label>
+        <label title="320 ms chunks, as a live stream would hear it; any length"><input type="radio" name="mode" value="streaming" />Streaming</label>
+      </span>
+      <span id="modeHint" class="hint"></span>
+    </div>
   </header>
 
   <div class="wrap">
@@ -123,11 +155,12 @@
         <h2><span class="dot g"></span> Transcribe a file</h2>
         <span class="spacer"></span>
         <button id="upCopy" class="mini" disabled>Copy</button>
+        <button id="upSave" class="mini" disabled>Save .txt</button>
       </div>
       <label id="drop" class="drop" role="button" tabindex="0">
         <strong>Drop an audio file here</strong>
-        <span>or click to browse · WAV, FLAC, OGG</span>
-        <input id="file" type="file" accept="audio/*,.wav,.flac,.ogg" />
+        <span>or click to browse · WAV, FLAC, OGG, MP3 · any sample rate</span>
+        <input id="file" type="file" accept="audio/*,.wav,.flac,.ogg,.mp3" />
       </label>
       <div id="fileLine" class="file-line"></div>
       <audio id="player" controls hidden></audio>
@@ -144,6 +177,7 @@
         <span id="micBadge" class="badge">idle</span>
         <span class="spacer"></span>
         <button id="micCopy" class="mini" disabled>Copy</button>
+        <button id="micSave" class="mini" disabled>Save .txt</button>
       </div>
       <div class="row">
         <button id="micBtn">● Start speaking</button>
@@ -152,7 +186,8 @@
         <span id="timer" class="timer">0.0s</span>
       </div>
       <div id="micOut" class="out empty" aria-live="polite">Press start, allow the mic, and speak.
-        Partials stream in live; the final line is re-decoded with full context when you stop.</div>
+        Partials stream in live; the final line is re-decoded with full context when you stop.
+        <kbd>Space</kbd> starts and stops.</div>
       <div id="micMeta" class="meta"></div>
     </div>
   </div>
@@ -181,10 +216,24 @@ const fmtDur = (s) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, "
         ? chip("LM", `α ${c.lm.alpha} · β ${c.lm.beta}`, "on")
         : chip("LM", "off (acoustic only)", "off")) +
       chip("chunk", `${c.chunk_ms} ms`);
+    if (!c.lm) { $("lmOn").checked = false; $("lmOn").disabled = true; }
+    $("modeHint").textContent = `auto: offline up to ${c.offline_max_s} s`;
   } catch { /* the strip is diagnostic; the demo still works without it */ }
 })();
 
-/* ---------- copy buttons ---------- */
+const lmOn = () => $("lmOn").checked ? 1 : 0;
+const mode = () => document.querySelector('input[name="mode"]:checked').value;
+
+/* ---------- copy / save buttons ---------- */
+function wireSave(btn, src, name) {
+  btn.onclick = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([src().trim() + "\n"], { type: "text/plain" }));
+    a.download = name();
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+}
 function wireCopy(btn, src) {
   btn.onclick = async () => {
     try {
@@ -197,9 +246,11 @@ function wireCopy(btn, src) {
 
 /* ---------- file upload ---------- */
 const fileInput = $("file"), drop = $("drop"), fileLine = $("fileLine"), player = $("player"),
-      upBtn = $("upBtn"), upOut = $("upOut"), upMeta = $("upMeta"), upCopy = $("upCopy");
+      upBtn = $("upBtn"), upOut = $("upOut"), upMeta = $("upMeta"), upCopy = $("upCopy"),
+      upSave = $("upSave");
 let upText = "", playerUrl = null, upTimer = null;
 wireCopy(upCopy, () => upText);
+wireSave(upSave, () => upText, () => (fileInput.files[0]?.name || "audio").replace(/\.[^.]*$/, "") + ".txt");
 
 function selectFile(f) {
   if (!f) return;
@@ -237,22 +288,22 @@ drop.addEventListener("drop", (e) => {
 
 upBtn.onclick = async () => {
   const f = fileInput.files[0]; if (!f) return;
-  upBtn.disabled = true; upCopy.disabled = true; upOut.className = "out empty";
+  upBtn.disabled = true; upCopy.disabled = true; upSave.disabled = true; upOut.className = "out empty";
   upMeta.className = "meta"; upMeta.textContent = "";
   const t0 = performance.now();
   const tick = () => { upOut.textContent = `decoding… ${((performance.now() - t0) / 1000).toFixed(1)}s`; };
   tick(); upTimer = setInterval(tick, 100);   // a beam+LM decode is seconds long; show it is alive
   const fd = new FormData(); fd.append("file", f);
   try {
-    const r = await fetch("/transcribe", { method: "POST", body: fd });
+    const r = await fetch(`/transcribe?mode=${mode()}&lm=${lmOn()}`, { method: "POST", body: fd });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || r.statusText);
     upText = j.text || "";
     upOut.className = upText ? "out" : "out empty";
     upOut.textContent = upText || "(no speech decoded)";
-    upCopy.disabled = !upText;
-    upMeta.textContent =
-      `${j.seconds.toFixed(1)}s audio · decoded in ${j.decode_s.toFixed(2)}s · RTF ${j.rtf.toFixed(3)}`;
+    upCopy.disabled = upSave.disabled = !upText;
+    upMeta.textContent = `${fmtDur(j.seconds)} audio · ${j.mode}${lmOn() ? " + LM" : ""}` +
+      ` · decoded in ${j.decode_s.toFixed(2)}s · RTF ${j.rtf.toFixed(3)}`;
   } catch (e) {
     upOut.className = "out error"; upOut.textContent = "Error: " + e.message;
   } finally {
@@ -262,10 +313,20 @@ upBtn.onclick = async () => {
 
 /* ---------- live mic ---------- */
 const micBtn = $("micBtn"), micStop = $("micStop"), micOut = $("micOut"), micMeta = $("micMeta"),
-      micBadge = $("micBadge"), micCopy = $("micCopy"), level = $("level"), timer = $("timer");
+      micBadge = $("micBadge"), micCopy = $("micCopy"), micSave = $("micSave"),
+      level = $("level"), timer = $("timer");
 let ctx, node, source, sink, analyser, stream, ws;
 let finalText = "", micText = "", meterRaf = null, timerId = null, startedAt = 0;
 wireCopy(micCopy, () => micText);
+wireSave(micSave, () => micText, () => `recording-${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.txt`);
+
+// Space toggles the microphone, unless focus is on something Space already operates.
+document.addEventListener("keydown", (e) => {
+  if (e.code !== "Space" || e.repeat) return;
+  if (e.target.closest("button, input, label, audio, [role=button]")) return;
+  e.preventDefault();
+  if (!micStop.disabled) micStop.click(); else if (!micBtn.disabled) micBtn.click();
+});
 
 function setBadge(t, live) {
   micBadge.textContent = t;
@@ -302,9 +363,9 @@ micBtn.onclick = async () => {
   }
 
   const wsScheme = location.protocol === "https:" ? "wss" : "ws";  // match page scheme (HTTPS→wss)
-  ws = new WebSocket(`${wsScheme}://${location.host}/stream`);
+  ws = new WebSocket(`${wsScheme}://${location.host}/stream?lm=${lmOn()}`);
   ws.binaryType = "arraybuffer";
-  finalText = ""; micText = ""; micCopy.disabled = true;
+  finalText = ""; micText = ""; micCopy.disabled = micSave.disabled = true;
   micOut.className = "out"; micOut.innerHTML = '<span class="partial">listening…</span>';
   micBtn.disabled = true; micBtn.classList.add("rec"); micStop.disabled = false;
   setBadge("recording", true);
@@ -320,9 +381,9 @@ micBtn.onclick = async () => {
       finalText = j.final; micText = finalText;
       micOut.className = finalText ? "out" : "out empty";
       micOut.textContent = finalText || "(no speech decoded)";
-      micCopy.disabled = !finalText;
+      micCopy.disabled = micSave.disabled = !finalText;
       micMeta.className = "meta";
-      micMeta.textContent = `final (full-context) · RTF ${j.rtf.toFixed(3)}`;
+      micMeta.textContent = `final · ${fmtDur(j.seconds)} · ${j.mode}${lmOn() ? " + LM" : ""} · RTF ${j.rtf.toFixed(3)}`;
       cleanupMic();
     }
   };

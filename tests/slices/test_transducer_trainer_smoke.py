@@ -9,10 +9,15 @@ import torch
 import torch._dynamo
 import yaml
 
-from src.shared_kernel.Checkpoint_Adapter import load_checkpoint, save_checkpoint
 from src.shared_kernel import Config_Adapter
+from src.shared_kernel.AudioIO_Adapter import load_row_audio
+from src.shared_kernel.Checkpoint_Adapter import load_checkpoint, save_checkpoint
 from src.shared_kernel.Config_Adapter import get_config
+from src.shared_kernel.LogMel_Transform import compute_log_mel
 from src.shared_kernel.Optimizer_Adapter import build_optimizer
+from src.slices.BuildManifest.NoiseManifest_Command import NoiseManifestCommand
+from src.slices.BuildManifest.NoiseManifest_Handler import build_noise_manifest
+from src.slices.ExtractFeatures.FeatureCache import manifest_fingerprint, write_feature_cache
 from src.slices.TrainAcousticModel.FusedBranchBlock import FusedBranchBlock
 from src.slices.TrainAcousticModel.SnapshotRotation import (
     drop_snapshots_after,
@@ -31,7 +36,7 @@ from src.slices.TrainAcousticModel.TransducerTrainer_Handler import (
     run_transducer,
 )
 
-_TOKENIZER = "data/tokenizer/bpe500.model"
+_TOKENIZER = get_config().model.tokenizer
 
 
 class _StubLog:
@@ -129,7 +134,24 @@ def _trimmed_corpus(tmp_path, name: str, n: int) -> str:
     return str(manifest)
 
 
-@pytest.mark.skipif(not os.path.isfile(_TOKENIZER), reason="needs the BPE-500 tokenizer")
+def _noise_cache(tmp_path, cache_dir: str) -> str:
+    # Two 6 s noise recordings listed and cached the way scripts/build_noise_manifest.py and
+    # scripts/precompute_features.py do it for MUSAN.
+    sr = get_config().audio.sample_rate
+    root = tmp_path / "musan" / "noise"
+    root.mkdir(parents=True)
+    rng = np.random.default_rng(1)
+    for i in range(2):
+        sf.write(str(root / f"n{i}.wav"), (rng.standard_normal(6 * sr) * 0.1).astype("float32"), sr)
+    manifest = str(tmp_path / "musan.jsonl")
+    build_noise_manifest(NoiseManifestCommand(str(tmp_path / "musan"), manifest))
+    rows = [json.loads(line) for line in open(manifest, encoding="utf-8")]
+    mels = [compute_log_mel(load_row_audio(r)).numpy() for r in rows]
+    write_feature_cache(cache_dir, "musan", mels, manifest_fingerprint(manifest))
+    return manifest
+
+
+@pytest.mark.skipif(not os.path.isfile(_TOKENIZER), reason="needs the model.tokenizer file")
 def test_run_transducer_end_to_end_on_cpu(tmp_path, monkeypatch):
     # Every phase in four steps: full-lattice warmup, the band switch, validation (label-looping
     # greedy both modes, band gap), a rolling snapshot, a branch point, then a resume.
@@ -148,6 +170,9 @@ def test_run_transducer_end_to_end_on_cpu(tmp_path, monkeypatch):
         max_frames_per_batch=1200,
     )
     (config / "training.yaml").write_text(yaml.safe_dump(training))
+    augment = yaml.safe_load((config / "augment.yaml").read_text())
+    augment.update(noise_prob=1.0, noise_manifest=_noise_cache(tmp_path, str(tmp_path / "cache")))
+    (config / "augment.yaml").write_text(yaml.safe_dump(augment))
     monkeypatch.setattr(Config_Adapter, "_CONFIG_DIR", config)
     get_config.cache_clear()
     cmvn = tmp_path / "cmvn.pt"
@@ -158,7 +183,7 @@ def test_run_transducer_end_to_end_on_cpu(tmp_path, monkeypatch):
             TrainSource(_trimmed_corpus(tmp_path, "cv", 3), "absent"),
         ),
         dev_splits=(DevSplit("other", _corpus(tmp_path, "dev", 3), "absent"),),
-        cache_dir=str(tmp_path / "no_cache"),
+        cache_dir=str(tmp_path / "cache"),  # holds only the noise cache: speech decodes
         tokenizer_model=_TOKENIZER,
         cmvn_path=str(cmvn),
         ckpt_dir=str(tmp_path / "ckpt"),

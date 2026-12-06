@@ -5,6 +5,10 @@ predictor_context: 2
 joiner_dim: 512
 # total = rnnt + ctc_loss_scale * ctc, both divided by the batch's token count (§6.4).
 ctc_loss_scale: 0.5
+# Self-conditioned intermediate CTC at S1's exit (S2Encoder.SelfConditionedCtc): its posteriors are
+# projected back into the stream that S2 and S3 read, and its loss joins the total at this scale,
+# per token like the others. Half the final head's weight; not screened. 0 = no head, no feedback.
+inter_ctc_loss_scale: 0.25
 # Banded RNN-T (§6.5): W tokens of lattice per frame around the CTC head's cumulative occupancy,
 # so W + 1 cells. 0 = the full lattice always.
 band_width: 16

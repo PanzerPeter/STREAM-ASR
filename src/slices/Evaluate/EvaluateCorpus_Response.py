@@ -15,7 +15,7 @@ class EvaluateCorpus_Response:
     num_char_errors: int
     num_ref_chars: int
     audio_s: float
-    # None unless this pass had the GPU to itself (EvaluateCorpus_Command.measure_timing).
+    # From the serial timing pass only (None when it is off): shared-GPU seconds time contention.
     # rtf = sum(decode_s)/sum(audio_s); latency_s is streaming-only (offline emits no partials);
     # finalize_s is the mean post-encoder search+rescore cost per utterance.
     rtf: float | None

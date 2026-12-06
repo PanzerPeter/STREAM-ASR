@@ -6,9 +6,10 @@ from torch.utils.data import ConcatDataset, DataLoader
 
 from src.shared_kernel.Config_Adapter import get_config
 from src.slices.ExtractFeatures.FeatureCache import FeatureCacheReader
-from src.slices.ExtractFeatures.FeatureCollator import collate_features
+from src.slices.ExtractFeatures.FeatureCollator import NoisyCollator, collate_features
 from src.slices.ExtractFeatures.FrameBucketSampler import FrameBucketSampler
 from src.slices.ExtractFeatures.LibriSpeechDataset import LibriSpeechDataset
+from src.slices.ExtractFeatures.NoiseBank import NoiseBank
 from src.slices.TrainAcousticModel.DevMetrics import DevSet
 from src.slices.TrainAcousticModel.TransducerTrainer_Command import TransducerTrainCommand
 
@@ -21,10 +22,21 @@ def _open_cache(cache_dir: str, split: str) -> FeatureCacheReader | None:
     return FeatureCacheReader(cache_dir, split)
 
 
+def _train_collate(cache_dir: str) -> NoisyCollator:
+    aug = get_config().augment
+    if _open_cache(cache_dir, aug.noise_cache_split) is None:
+        raise FileNotFoundError(
+            f"augment.noise_prob > 0 needs the {aug.noise_cache_split!r} mel cache in {cache_dir} "
+            "(COMMANDS.md: build the MUSAN manifest and cache), or set noise_prob: 0"
+        )
+    return NoisyCollator(NoiseBank(cache_dir, aug.noise_cache_split, aug.noise_manifest))
+
+
 def build_loaders(
     cmd: TransducerTrainCommand, tokenizer
 ) -> tuple[DataLoader, FrameBucketSampler, list[DevSet]]:
     tr = get_config().training.transducer
+    aug = get_config().augment
 
     def sampler_for(manifests: tuple[str, ...], shuffle: bool) -> FrameBucketSampler:
         return FrameBucketSampler(
@@ -48,7 +60,7 @@ def build_loaders(
     train = DataLoader(
         train_ds,
         batch_sampler=sampler,
-        collate_fn=collate_features,
+        collate_fn=_train_collate(cmd.cache_dir) if aug.noise_prob > 0 else collate_features,
         num_workers=cmd.num_workers,
         pin_memory=True,
     )

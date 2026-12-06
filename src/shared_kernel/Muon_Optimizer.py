@@ -13,6 +13,14 @@
 # step into ~440 -- the same arithmetic, issued in bulk. (Running the iteration in bf16 would be
 # faster still and is what Jordan's reference does, but measured on this model it moves the update
 # direction by ~7% relative to fp64 where fp32/TF32 moves it by 0.09%, so it stays in fp32.)
+#
+# Optional NorMuon (Li et al. 2025, arXiv 2510.05491): an orthogonalised update still has very
+# unequal row norms, so a few output neurons take most of the step. With row_beta2 > 0 each row is
+# divided by the root of an EMA of its mean square, then the whole update is scaled back to the
+# Frobenius norm the plain Muon update had. The paper rescales to AdamW's RMS instead; keeping
+# Muon's norm keeps the step size, and so the learning rate tuned for plain Muon, unchanged: only
+# how the step is shared between rows moves. The EMA needs no bias correction for the same reason
+# (a uniform factor on every row cancels in the rescale).
 from typing import Callable, overload
 
 import torch
@@ -47,9 +55,13 @@ class Muon(torch.optim.Optimizer):
         momentum: float = 0.95,
         ns_steps: int = 5,
         weight_decay: float = 0.0,
+        row_beta2: float = 0.0,
     ) -> None:
+        if not 0.0 <= row_beta2 < 1.0:
+            raise ValueError(f"row_beta2 must be in [0, 1), got {row_beta2}")
         defaults = dict(lr=lr, momentum=momentum, ns_steps=ns_steps, weight_decay=weight_decay)
         super().__init__(params, defaults)
+        self.row_beta2 = row_beta2
 
     # `Optimizer.step` is declared with these two overloads, and an override has to repeat them
     # or it reads as returning `float | None` where the base promises `float`.
@@ -94,6 +106,8 @@ class Muon(torch.optim.Optimizer):
             # Match the update's RMS to the parameter's fan geometry (Jordan's scaling). Shape is
             # constant within a bucket, so this folds into the batched multiply.
             updates = updates.mul_(max(1.0, shape[0] / shape[1]) ** 0.5)
+            if self.row_beta2:
+                updates = self._normalise_rows([p for p, _, _ in items], updates)
             applies: dict[tuple[float, float], tuple[list, list]] = {}
             for (p, lr, weight_decay), update in zip(items, updates):
                 params, deltas = applies.setdefault((lr, weight_decay), ([], []))
@@ -104,3 +118,19 @@ class Muon(torch.optim.Optimizer):
                     torch._foreach_mul_(params, 1.0 - lr * weight_decay)
                 torch._foreach_add_(params, deltas, alpha=-lr)
         return loss
+
+    def _normalise_rows(self, params: list[torch.Tensor], updates: torch.Tensor) -> torch.Tensor:
+        # updates: [N, rows, cols], one shape class. Rows are output neurons ([out, in] weights).
+        row_sq = []
+        for p in params:
+            state = self.state[p]
+            if "row_sq" not in state:
+                state["row_sq"] = torch.zeros(p.shape[0], device=p.device, dtype=torch.float32)
+            row_sq.append(state["row_sq"])
+        torch._foreach_lerp_(
+            row_sq, list(updates.pow(2).mean(dim=2).unbind(0)), 1.0 - self.row_beta2
+        )
+        scale = torch.stack(row_sq).add_(1e-12).rsqrt_().unsqueeze(2)  # [N, rows, 1]
+        norm = torch.linalg.matrix_norm(updates).view(-1, 1, 1)
+        normed = updates * scale
+        return normed.mul_(norm / (torch.linalg.matrix_norm(normed).view(-1, 1, 1) + 1e-12))

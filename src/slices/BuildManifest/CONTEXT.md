@@ -13,17 +13,22 @@ train the BPE tokenizer over their transcripts.
   `BuildCommonVoiceManifestResponse` (row counts, per-filter drops, hours before/after trimming);
   side effect: `cv-train`, `cv-dev`, `cv-test`, `cv-dev2k` JSONL
 - Tokenizer: `TrainTokenizerCommand(manifests, ...)` → `train_tokenizer` → `str` (model path);
-  side effect: `data/tokenizer/bpe500.{model,vocab}`
+  side effect: the `model.tokenizer` file (`data/tokenizer/bpe1024.{model,vocab}`), sized
+  `model.vocab_size`
+- Noise: `NoiseManifestCommand(root, manifest_out)` → `build_noise_manifest` → `int` (row count);
+  side effect: `data/manifests/musan.jsonl`, one row per MUSAN WAV of at least 5 s, sorted by path,
+  empty transcripts (`scripts/build_noise_manifest.py`)
 - Speed-perturb: `SpeedPerturbManifestCommand` → `build_speed_perturb_manifest` → `int` (row
   count); side effect: `manifest_out` JSONL with a `speed` field per row (paired 2x: the
   original plus one factor drawn per utterance from `speeds`, default 0.9/1.1)
 
 ## Data Ownership
-- Consumes: `data/{Train,Val,Test}` (LibriSpeech FLAC), `data/CommonVoice/` (an extracted
+- Consumes: `data/{Train,Val,Test}` (LibriSpeech FLAC), `data/musan/` (unpacked MUSAN, deletable
+  once its cache is built), `data/CommonVoice/` (an extracted
   `cv-corpus-*/en`: `validated.tsv`, `dev.tsv`, `test.tsv`, `clips/*.mp3`).
 - Produces artifacts: `data/manifests/*.jsonl` (incl. `train_sp2.jsonl`, the paired 2x
   speed-perturbed train set, and `cv-{train,dev,test,dev2k}.jsonl`) and
-  `data/tokenizer/bpe500.{model,vocab}`.
+  `data/tokenizer/bpe1024.{model,vocab}` and `data/manifests/musan.jsonl`.
 
 ## Shared Kernel
 - `Transcript_Transform.normalise_transcript`: Common Voice sentences into the output alphabet,

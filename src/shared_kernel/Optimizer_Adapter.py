@@ -59,6 +59,7 @@ def build_optimizer(model: nn.Module, cfg: OptimConfig) -> list[torch.optim.Opti
         momentum=cfg.muon_momentum,
         ns_steps=cfg.ns_steps,
         weight_decay=cfg.weight_decay,
+        row_beta2=cfg.muon_row_beta2,
     )
     adamw = torch.optim.AdamW(
         lr_groups(adamw_p, cfg.adamw_lr, cfg.weight_decay),

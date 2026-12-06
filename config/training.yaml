@@ -12,10 +12,11 @@ transducer:
   total_steps: 1200000
   lr_decay_frac: 0.25            # WSD: 1-sqrt anneal over the last quarter
   lr_min_ratio: 0.01
-  # Branched cooldowns (§9.3): the trunk checkpoint at the WSD decay start of a 600k budget is kept
-  # as transducer_branch450000.pt, never rolled off, so the 600k model (the equal-compute
-  # comparison) is one anneal resumed from it.
-  branch_points: [450000]
+  # Branched cooldowns (§9.3): trunk checkpoints kept as transducer_branch{N}.pt, never rolled off.
+  # 450k is the WSD decay start of a 600k budget (the equal-compute comparison with v2.5's 600k
+  # branch); 900k is this run's own decay start, so a longer budget can later resume from a
+  # pre-anneal trunk instead of re-warming the annealed one.
+  branch_points: [450000, 900000]
   grad_clip: 5.0
   # GradNormGuard on train/grad_norm_guarded (weight matrices): aborts, without checkpointing, when
   # the median of the last guard_window log windows exceeds guard_trend_factor x the run's quietest

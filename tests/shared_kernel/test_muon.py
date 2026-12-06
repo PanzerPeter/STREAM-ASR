@@ -45,3 +45,39 @@ def test_muon_rejects_non_2d_params():
     opt = Muon([w], lr=0.01)
     with pytest.raises(ValueError):
         opt.step()
+
+
+def _one_step(row_beta2: float, grads: list[torch.Tensor]) -> list[torch.Tensor]:
+    # Returns each step's update (param before minus after, over lr), from the same start.
+    torch.manual_seed(0)
+    w = torch.nn.Parameter(torch.randn(24, 16))
+    opt = Muon([w], lr=0.1, momentum=0.0, row_beta2=row_beta2)
+    updates = []
+    for g in grads:
+        before = w.detach().clone()
+        w.grad = g.clone()
+        opt.step()
+        updates.append((before - w.detach()) / 0.1)
+    return updates
+
+
+def test_normuon_keeps_the_muon_step_size_and_evens_the_rows():
+    # NorMuon only redistributes the step between rows: the update's Frobenius norm is plain
+    # Muon's, so a learning rate tuned for Muon still applies; the rows' norms become even.
+    torch.manual_seed(1)
+    g = torch.randn(24, 16) * torch.linspace(0.1, 5.0, 24)[:, None]  # very unequal rows
+    plain = _one_step(0.0, [g] * 20)
+    rows = _one_step(0.95, [g] * 20)
+    for a, b in zip(plain, rows):
+        assert torch.allclose(torch.linalg.matrix_norm(a), torch.linalg.matrix_norm(b), rtol=1e-5)
+    spread = lambda u: (u.norm(dim=1).max() / u.norm(dim=1).min()).item()  # noqa: E731
+    assert spread(rows[-1]) < 1.01 < spread(plain[-1])
+
+
+def test_row_beta2_zero_is_plain_muon():
+    # Momentum 0: the update is the orthogonalised gradient at Jordan's fan scaling, exactly.
+    g = torch.randn(24, 16)
+    expected = newton_schulz_orthogonalize(g) * (24 / 16) ** 0.5
+    assert torch.allclose(_one_step(0.0, [g])[0], expected, atol=1e-6)
+    with pytest.raises(ValueError, match="row_beta2"):
+        Muon([torch.nn.Parameter(torch.randn(2, 2))], row_beta2=1.0)

@@ -1,9 +1,9 @@
 # A live microphone session for the Demo slice.
 # Audio arrives incrementally (PCM chunks over a WebSocket); this drives the causal encoder
 # chunk-by-chunk with a bounded cache and returns a running label-looping greedy hypothesis as a
-# *partial*. When the speaker stops, finalize() re-decodes the fully buffered waveform offline (full
-# context, beam search): the design's "revise on endpoint" policy, which is the demo's choice and
-# never part of a reported streaming WER.
+# *partial*. When the speaker stops, the caller re-decodes `buffer` through the handler (full
+# context and beam search for an utterance of normal length): the design's "revise on endpoint"
+# policy, which is the demo's choice and never part of a reported streaming WER.
 #
 # Why two paths: the log-mel front end is center-padded, so a partial recomputed on a growing
 # buffer is only exact away from its trailing edge: perfect for a live caption, wrong for a final
@@ -12,7 +12,6 @@
 import torch
 
 from src.shared_kernel.LogMel_Transform import compute_log_mel
-from src.slices.Decode.StreamingDecode_Response import StreamingDecode_Response
 from src.slices.Decode.StreamingDecoder_Handler import StreamingDecoder_Handler
 from src.slices.TrainAcousticModel.DwSepSubsampling import FRONTEND_STRIDE
 
@@ -20,7 +19,7 @@ from src.slices.TrainAcousticModel.DwSepSubsampling import FRONTEND_STRIDE
 class StreamingSession:
     def __init__(self, handler: StreamingDecoder_Handler) -> None:
         # Reuses the handler's model/tokenizer/searcher (incl. any LM fusion) so a live session and
-        # a file decode share one configuration; finalize() delegates back to it. The searcher is
+        # a file decode share one configuration. The searcher is
         # NOT rebuilt here -- self.h.searcher is the handler's single TransducerBeamSearch.
         self.h = handler
         self.cfg = handler.cfg
@@ -39,7 +38,7 @@ class StreamingSession:
         # Append new mono PCM, (re)compute features on the whole buffer, feed every *complete* new
         # encoder chunk, and return a running greedy-transducer partial over all memory accumulated
         # so far. A trailing partial chunk waits for more audio; the center-padded tail is resolved
-        # exactly by finalize().
+        # exactly by the endpoint re-decode.
         self.buffer = torch.cat([self.buffer, pcm.reshape(-1).to(torch.float32)])
         if self.buffer.numel() == 0:
             return ""
@@ -53,14 +52,9 @@ class StreamingSession:
         if not self._mems:
             return ""
         # Greedy over the accumulated memory is cheap and monotonic-enough for live captions; the
-        # exact final comes from finalize()'s beam search over the offline-encoded memory.
+        # exact final comes from the endpoint beam search over the offline-encoded memory.
         memory = torch.cat(self._mems, dim=1)
         ids, _ = self.h.model.greedy_decode(
             memory, torch.tensor([memory.shape[1]]), self.cfg.decode.max_symbols
         )
         return self.h.tok.decode(ids[0])
-
-    @torch.no_grad()
-    def finalize(self) -> StreamingDecode_Response:
-        # Endpoint: authoritative offline decode (full context + beam search) over the full buffer.
-        return self.h.decode_waveform(self.buffer, streaming=False)

@@ -66,6 +66,11 @@ class FusedBranchBlock(nn.Module):
         )
         self.gate = nn.Parameter(torch.full((dim,), m.gate_init))
         self.gate_attn = nn.Parameter(torch.full((dim,), m.gate_init))
+        # Created last and zero, so it draws no RNG and the init equals the causal model's. 3-D,
+        # like the conv kernel, so it trains on AdamW, not Muon.
+        self.future = m.conv_future
+        if self.future:
+            self.future_w = nn.Parameter(torch.zeros(self.future, 1, self.hf))
 
     def beta(self, attn: bool = False) -> torch.Tensor:
         gate = self.gate_attn if attn else self.gate
@@ -86,7 +91,11 @@ class FusedBranchBlock(nn.Module):
         return x + self.beta(attn) * rms_norm(y)
 
     def _finish(
-        self, x: torch.Tensor, a: torch.Tensor, hist: torch.Tensor | None
+        self,
+        x: torch.Tensor,
+        a: torch.Tensor,
+        hist: torch.Tensor | None,
+        fut: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The attention step's residual update, then the MLP step. Returns the block output and
         the conv's next left context; hist is the kernel-1 frames of u before this call's (None =
@@ -95,7 +104,14 @@ class FusedBranchBlock(nn.Module):
         u, z = self._project(x, "uz")
         pad = self.kernel - 1
         u_hist = F.pad(u, (0, 0, pad, 0)) if hist is None else torch.cat([hist, u], dim=1)
-        c = self.conv(u_hist.transpose(1, 2)).transpose(1, 2) * F.silu(z)
+        c = self.conv(u_hist.transpose(1, 2)).transpose(1, 2)
+        if fut is not None:
+            t = u.shape[1]
+            u_ahead = F.pad(u, (0, 0, 0, self.future))
+            m, w = fut.to(u.dtype), self.future_w.to(u.dtype)
+            for j in range(self.future):
+                c = c + w[j] * (u_ahead[:, j + 1 : j + 1 + t] * m[..., j : j + 1])
+        c = c * F.silu(z)
         return self._add(x, F.linear(c, self.w_out["c"])), u_hist[:, u_hist.shape[1] - pad :]
 
     def _gated_attention(
@@ -115,18 +131,26 @@ class FusedBranchBlock(nn.Module):
         b, _, t, _ = out.shape
         return out.transpose(1, 2).reshape(b, t, self.dim) * torch.sigmoid(g)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-        """x [B, T, d]; mask [B, 1, T or 1, T] bool, True = attend."""
+    def forward(
+        self, x: torch.Tensor, mask: torch.Tensor | None, fut: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """x [B, T, d]; mask [B, 1, T or 1, T] bool, True = attend; fut [B, T, future] bool, the
+        conv's readable look-ahead (make_future_mask), None when the conv is causal."""
         q, k, v, g = self._project(x, "qkvg")
         pos = torch.arange(x.shape[1], device=x.device)
         v_h = v.view(v.shape[0], v.shape[1], self.heads, self.head_dim).transpose(1, 2)
         a = self._gated_attention(
             self._heads(q, self.q_gain), self._heads(k, self.k_gain), v_h, g, pos, pos, mask
         )
-        return self._finish(x, a, None)[0]
+        return self._finish(x, a, None, fut)[0]
 
     def streaming_forward(
-        self, x: torch.Tensor, cache: BlockCache, valid: torch.Tensor, left: int
+        self,
+        x: torch.Tensor,
+        cache: BlockCache,
+        valid: torch.Tensor,
+        left: int,
+        fut: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, BlockCache]:
         """One chunk. valid [B, C] marks real frames; left is this rate's history (-1 unlimited)."""
         q, k, v, g = self._project(x, "qkvg")
@@ -143,7 +167,7 @@ class FusedBranchBlock(nn.Module):
             self._heads(q, self.q_gain), k_all, v_all, g, k_pos[n_keys - n_q :], k_pos, mask
         )
         keep = n_keys if left < 0 else min(n_keys, left)
-        out, conv = self._finish(x, a, cache.conv)
+        out, conv = self._finish(x, a, cache.conv, fut)
         new = BlockCache(
             conv=conv.detach(),
             k=k_all[:, :, n_keys - keep :].detach(),

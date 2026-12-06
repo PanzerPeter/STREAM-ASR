@@ -1,5 +1,6 @@
 import torch
 
+from src.shared_kernel.Config_Adapter import get_config
 from src.slices.ExtractFeatures.FeatureCollator import collate_features
 from src.slices.TrainAcousticModel.TransducerModel import TransducerModel
 
@@ -15,7 +16,10 @@ def test_forward_shapes_and_unit_rms_memory():
     model = TransducerModel(cmvn_path=None).eval()
     b = _batch()
     memory, out_len, ctc_logits = model(b.features, b.feature_lengths)
-    assert ctc_logits.shape[-1] == 501 and memory.shape[1] == ctc_logits.shape[1]
+    assert (
+        ctc_logits.shape[-1] == get_config().model.logits_width
+        and memory.shape[1] == ctc_logits.shape[1]
+    )
     assert out_len.tolist() == [20, 15]  # 12.5 Hz: one memory frame per 8 mel frames
     # Invariant 2: the encoder memory is rms_normed, RMS exactly 1 per frame.
     rms = memory.pow(2).mean(-1).sqrt()
@@ -25,7 +29,9 @@ def test_forward_shapes_and_unit_rms_memory():
 def test_parameter_budget_matches_the_design():
     model = TransducerModel(cmvn_path=None)
     enc = sum(p.numel() for p in model.encoder.parameters()) / 1e6
-    assert abs(enc - 61.78) < 0.01  # §2: [4, 8, 0, 8] at [320, 512, 640, 512], attention then MLP
+    # §2: [4, 8, 0, 8] at [320, 512, 640, 512], attention then MLP (61.78 M), plus the
+    # self-conditioned CTC head at S1 over BPE-1024 (1.05 M).
+    assert abs(enc - 62.83) < 0.01
 
 
 def test_joint_loss_finite_with_finite_grads_band_on_and_off():
@@ -35,6 +41,7 @@ def test_joint_loss_finite_with_finite_grads_band_on_and_off():
             model.zero_grad(set_to_none=True)
             terms = model.joint_loss(_batch(), chunk, left, use_band)
             assert torch.isfinite(terms.total) and float(terms.band_infeasible) == 0.0
+            assert float(terms.inter_ctc) > 0  # the self-conditioned head's loss is live
             terms.total.backward()
             grads = [p.grad for p in model.parameters() if p.grad is not None]
             assert grads and all(torch.isfinite(g).all() for g in grads)
@@ -70,7 +77,7 @@ def test_joint_loss_under_bf16_autocast():
 
 def _framewise_greedy(model: TransducerModel, memory: torch.Tensor, max_symbols: int):
     # The reference: frame by frame, emit up to max_symbols non-blanks, then step time.
-    blank = 500
+    blank = model._blank
     state = model.predictor.init_state(1, memory.device)
     prev = torch.full((1,), blank, dtype=torch.long)
     ids, frames = [], []
@@ -92,7 +99,7 @@ def test_label_looping_equals_framewise():
     model = TransducerModel(cmvn_path=None).eval()
     with torch.no_grad():
         # Bias the blank so the random-init model emits sparsely, like a trained one.
-        model.joiner.out.bias[500] += 4.0
+        model.joiner.out.bias[model._blank] += 4.0
         memory = torch.randn(3, 41, model.encoder.output_dim)
         lengths = torch.tensor([41, 30, 7])
         for max_symbols in (1, 2, 5):

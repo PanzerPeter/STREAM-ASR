@@ -1,6 +1,12 @@
 # 2-D hidden matrices go to Muon, everything else to AdamW (MODEL_ARCHITECTURE.md §9.2).
-muon_lr: 1.0e-2
-adamw_lr: 7.5e-4
+# x0.354 of v2.5's peaks: the optimum falls with the horizon, and 240k proxies at x0.5 and x0.25
+# put the 1.2M optimum one half-step below x0.5 (research log, next/ANALYSIS.md §8).
+muon_lr: 3.54e-3
+adamw_lr: 2.65e-4
 muon_momentum: 0.95
 ns_steps: 5
 weight_decay: 1.0e-2
+# NorMuon: each output row of a Muon update is divided by the root of an EMA (this beta) of its
+# mean square, then the update is rescaled to plain Muon's norm, so the step size and the tuned
+# learning rate are unchanged (Muon_Optimizer.py). 0 = plain Muon.
+muon_row_beta2: 0.95

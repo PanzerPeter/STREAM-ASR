@@ -11,6 +11,8 @@
 # interrupted pass is restarted with the same command and only redoes the split it died in
 # (the granularity is a whole split -- there is no mid-split resume). Delete a split's
 # `<split>.header.json` to force it to be rebuilt.
+import os
+
 from src.shared_kernel.Config_Adapter import get_config
 from src.slices.ExtractFeatures.PrecomputeFeatures_Command import PrecomputeFeaturesCommand
 from src.slices.ExtractFeatures.PrecomputeFeatures_Handler import precompute_features
@@ -23,12 +25,17 @@ SPLITS = [
     ("data/manifests/cv-dev2k.jsonl", "cv-dev2k"),
     ("data/manifests/test.jsonl", "test"),
     ("data/manifests/test-other.jsonl", "test-other"),
+    # Background noise for NoiseMixBatch (~6 GB): built only once its manifest exists.
+    ("data/manifests/musan.jsonl", "musan"),
 ]
 
 
 def main() -> None:
     cache_dir = get_config().features.cache_dir
     for manifest, split in SPLITS:
+        if split == "musan" and not os.path.isfile(manifest):
+            print(f"{split}: no {manifest}, skipped (scripts/build_noise_manifest.py)")
+            continue
         n = precompute_features(PrecomputeFeaturesCommand(manifest, split, cache_dir))
         print(f"{split}: {n} utts cached in {cache_dir}")
 

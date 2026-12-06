@@ -4,7 +4,6 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from src.shared_kernel.AudioIO_Adapter import load_audio
 from src.shared_kernel.Config_Adapter import get_config
 from src.shared_kernel.LogMel_Transform import compute_log_mel
 from src.slices.Decode.StreamingDecode_Command import StreamingDecode_Command
@@ -80,12 +79,11 @@ def test_fuse_lm_gate_loads_only_when_requested(monkeypatch):
     assert off.lm_scorer is None and loaded == [0.3]  # gate off -> _load_lm not called again
 
 
-def test_nbest_for_rescore_separates_acoustic_and_lm(tmp_path, monkeypatch):
-    # Rescore-mode tuning contract: nbest_for_rescore runs the beam LM-OFF (so the hypothesis set +
-    # acoustic scores are alpha-independent, byte-identical to a plain acoustic search over the same
-    # memory) and attaches the *unweighted* LM sequence logprob per hypothesis for external alpha
-    # rescoring. A stub scorer (raw logprob = -words in the decoded text, and the stub tokenizer
-    # writes one word per id) proves the wiring without a real LM.
+def test_nbest_terms_separate_acoustic_lm_and_emission(monkeypatch):
+    # Rescore-mode contract: nbest_terms runs the beam LM-OFF (so the hypothesis set + acoustic
+    # scores are alpha-independent, identical to a plain acoustic search over the same memory) and
+    # attaches the *unweighted* LM and internal-LM sequence logprobs per hypothesis. A stub scorer
+    # (raw logprob = -words in the decoded text, one word per id) proves the wiring without an LM.
     torch.manual_seed(0)
     model = TransducerModel(cmvn_path=None).eval()
 
@@ -95,27 +93,25 @@ def test_nbest_for_rescore_separates_acoustic_and_lm(tmp_path, monkeypatch):
 
     monkeypatch.setattr(StreamingDecoder_Handler, "_load_lm", lambda self: _StubScorer())
     handler = StreamingDecoder_Handler(model, _StubTok(), beam_size=4, fuse_lm=True, lm_weight=1.0)
-    path = _write_wav(tmp_path)
+    mem = torch.randn(1, 10, model.encoder.output_dim)
     with torch.no_grad():
-        nb = handler.nbest_for_rescore(StreamingDecode_Command(audio_path=path, streaming=False))
-        wave = load_audio(path)
-        mem, _ = handler._encode(wave, False, 0.0)
+        nb = handler.nbest_terms(mem, streaming=True)
         ref = TransducerBeamSearch(model, 4, handler.cfg.decode.max_symbols).search(mem)
     assert [(e.ids, e.acoustic) for e in nb] == [(i, a) for i, a, _ in ref]
     assert all(e.lm == -float(len(e.ids)) for e in nb)  # unweighted LM score attached
     # The internal-LM term is attached unweighted too, so one decode serves the whole beta grid.
     assert all(e.ilm <= 0.0 for e in nb)
+    # Emission times are the live decoder's: one per token, at the end of its streaming chunk.
+    assert all(e.emit_s == handler._emit_times(f, True) for e, (_, _, f) in zip(nb, ref))
 
 
-def test_nbest_for_rescore_requires_lm():
+def test_nbest_terms_without_lm_are_acoustic_only():
     torch.manual_seed(0)
     model = TransducerModel(cmvn_path=None).eval()
-    handler = StreamingDecoder_Handler(model, _StubTok(), fuse_lm=False)  # no LM attached
-    try:
-        handler.nbest_for_rescore(StreamingDecode_Command(audio_path="x", streaming=False))
-    except ValueError:
-        return
-    raise AssertionError("nbest_for_rescore must reject a handler with no LM")
+    handler = StreamingDecoder_Handler(model, _StubTok(), beam_size=1, fuse_lm=False)
+    with torch.no_grad():
+        nb = handler.nbest_terms(torch.randn(1, 10, model.encoder.output_dim), streaming=False)
+    assert len(nb) == 1 and nb[0].lm == 0.0 and nb[0].ilm == 0.0
 
 
 def test_length_bonus_reorders_toward_longer_hypotheses():

@@ -39,8 +39,8 @@ def test_sweep_selects_a_length_bonus_that_fixes_deletions():
 
     # hyp 0: 1 token, best acoustic, 2 deletions. hyp 1: 3 tokens, worse acoustic, correct.
     nbest = [
-        NbestEntry(ids=[1], acoustic=-1.0, lm=0.0, ilm=0.0),
-        NbestEntry(ids=[1, 2, 3], acoustic=-2.0, lm=0.0, ilm=0.0),
+        NbestEntry(ids=[1], acoustic=-1.0, lm=0.0, ilm=0.0, emit_s=[]),
+        NbestEntry(ids=[1, 2, 3], acoustic=-2.0, lm=0.0, ilm=0.0, emit_s=[]),
     ]
     prepared = [(nbest, [2, 0], 3)]
 

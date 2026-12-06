@@ -14,15 +14,15 @@ def test_loads_representative_values():
     assert cfg.audio.n_mels == 80
     assert cfg.model.stack_dims == (320, 512, 640, 512)
     assert cfg.model.stack_blocks == (4, 8, 0, 8)
-    assert cfg.model.vocab_size == 500
+    assert cfg.model.vocab_size == 1024
     assert cfg.training.transducer.total_steps == 1200000
     assert cfg.training.transducer.warmup_steps == 5000
 
 
 def test_derived_values():
     cfg = get_config()
-    assert cfg.model.blank_id == cfg.model.vocab_size == 500
-    assert cfg.model.logits_width == 501
+    assert cfg.model.blank_id == cfg.model.vocab_size == 1024
+    assert cfg.model.logits_width == 1025
 
 
 def test_lists_coerce_to_tuples():

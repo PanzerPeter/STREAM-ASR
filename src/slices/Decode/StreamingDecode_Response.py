@@ -5,12 +5,15 @@ from dataclasses import dataclass
 class NbestEntry:
     """One acoustic n-best hypothesis with its rescoring terms kept SEPARATE, so a whole
     (lm_weight, ilm_weight) grid can be ranked over a single cached decode without re-decoding.
-    `lm` and `ilm` are unweighted log-probabilities; the weights are applied by the ranker."""
+    `lm` and `ilm` are unweighted log-probabilities (0.0 when no LM is attached); the weights are
+    applied by the ranker. `emit_s` is the audio time each token could first be shown, as in
+    `StreamingDecode_Response.token_emit_s`."""
 
     ids: list[int]
     acoustic: float
     lm: float
     ilm: float
+    emit_s: list[float]
 
 
 @dataclass(frozen=True)

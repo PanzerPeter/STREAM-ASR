@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from src.shared_kernel.Config_Adapter import get_config
 from src.shared_kernel.RnntLoss import occupancy_band, rnnt_loss
 from src.slices.ExtractFeatures.FeatureBatch_Response import FeatureBatch
+from src.slices.ExtractFeatures.NoiseMixBatch import mix_noise_batch
 from src.slices.ExtractFeatures.SpecAugmentBatch import apply_spec_augment_batch
 from src.slices.TrainAcousticModel.DwSepSubsampling import FRONTEND_STRIDE
 from src.slices.TrainAcousticModel.S2Encoder import S2Encoder
@@ -24,6 +25,7 @@ class LossTerms:
     total: torch.Tensor
     rnnt: torch.Tensor
     ctc: torch.Tensor
+    inter_ctc: torch.Tensor  # 0 without the self-conditioned head
     band_scale: torch.Tensor  # median c(T-1)/U before the rescale; nan while the band is off
     band_infeasible: torch.Tensor  # utterances whose band misses a terminal; must stay 0
 
@@ -42,6 +44,7 @@ class TransducerModel(nn.Module):
         self.joiner = TransducerJoiner(self.encoder.output_dim)
         self._blank = cfg.model.blank_id
         self._ctc_scale = t.ctc_loss_scale
+        self._inter_ctc_scale = t.inter_ctc_loss_scale
         self._band_width = t.band_width
         self._spec_augment = cfg.training.transducer.spec_augment
 
@@ -52,7 +55,7 @@ class TransducerModel(nn.Module):
         chunk_size: int = 0,
         left_context: int = -1,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        memory, out_lengths = self.encoder(features, lengths, chunk_size, left_context)
+        memory, out_lengths, _ = self.encoder(features, lengths, chunk_size, left_context)
         return memory, out_lengths, self.ctc_head(memory)
 
     def transducer_cost(
@@ -101,31 +104,40 @@ class TransducerModel(nn.Module):
         flens = batch.feature_lengths.to(device, non_blocking=True)
         tokens = batch.tokens.to(device, non_blocking=True)
         tlens = batch.token_lengths.to(device, non_blocking=True)
+        if batch.noise is not None and self.training:
+            feats = mix_noise_batch(feats, flens, batch.noise.to(device, non_blocking=True))
         if self._spec_augment and self.training:
             feats = apply_spec_augment_batch(feats, flens, self.encoder.cmvn_mean)
-        memory, out_len, logits = self(feats, flens, chunk_size, left_context)
+        memory, out_len, inter_logits = self.encoder(feats, flens, chunk_size, left_context)
         n_tok = tlens.sum().clamp(min=1)
-        log_probs = F.log_softmax(logits.float(), dim=-1)
-        ctc = (
-            F.ctc_loss(
-                log_probs.transpose(0, 1),
-                tokens,
-                out_len,
-                tlens,
-                blank=self._blank,
-                reduction="sum",
-                zero_infinity=True,
+        log_probs = F.log_softmax(self.ctc_head(memory).float(), dim=-1)
+
+        def ctc_cost(lp: torch.Tensor) -> torch.Tensor:
+            return (
+                F.ctc_loss(
+                    lp.transpose(0, 1),
+                    tokens,
+                    out_len,
+                    tlens,
+                    blank=self._blank,
+                    reduction="sum",
+                    zero_infinity=True,
+                )
+                / n_tok
             )
-            / n_tok
-        )
+
+        ctc = ctc_cost(log_probs)
+        inter_ctc = log_probs.new_zeros(())
+        if inter_logits is not None:
+            inter_ctc = ctc_cost(F.log_softmax(inter_logits.float(), dim=-1))
         nan = log_probs.new_full((), float("nan"))
         band_lo, scale, infeasible = None, nan, log_probs.new_zeros(())
         if use_band and self._band_width > 0:
             band_lo, scales, flags = self.band(log_probs, out_len, tlens)
             scale, infeasible = scales.median(), flags.sum().float()
         rnnt = self.transducer_cost(memory, out_len, tokens, tlens, band_lo).sum() / n_tok
-        total = rnnt + self._ctc_scale * ctc
-        return LossTerms(total, rnnt, ctc, scale, infeasible)
+        total = rnnt + self._ctc_scale * ctc + self._inter_ctc_scale * inter_ctc
+        return LossTerms(total, rnnt, ctc, inter_ctc, scale, infeasible)
 
     @torch.no_grad()
     def greedy_decode(
@@ -196,11 +208,11 @@ class TransducerModel(nn.Module):
         completed and `tail_chunks` whole chunks of mean fill follow, all of their frames kept.
         chunk_size 0 = offline (no tail). Returns (memory, kept lengths)."""
         if chunk_size <= 0:
-            memory, out_len = self.encoder(features, lengths)
+            memory, out_len, _ = self.encoder(features, lengths)
             return memory, out_len
         mel_chunk = chunk_size * FRONTEND_STRIDE
         extra = mel_chunk * (tail_chunks + 1)
-        memory, _ = self.encoder(
+        memory, _, _ = self.encoder(
             F.pad(features, (0, 0, 0, extra)), lengths, chunk_size, left_context
         )
         per_chunk = mel_chunk // self.encoder.mel_frames_per_output

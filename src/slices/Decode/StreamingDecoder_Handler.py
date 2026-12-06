@@ -156,19 +156,20 @@ class StreamingDecoder_Handler:
         scored.sort(key=lambda c: c[1], reverse=True)
         return scored
 
-    def nbest_for_rescore(self, cmd: StreamingDecode_Command) -> list[NbestEntry]:
-        # Weight tuning: the acoustic n-best with the UNWEIGHTED LM and internal-LM sequence
-        # logprobs attached. Neither weight moves the acoustic beam, so one decode serves the grid.
-        if self.lm_scorer is None:
-            raise ValueError("nbest_for_rescore requires an LM: fuse_lm=True with lm_weight>0")
-        memory, _ = self._encode(load_audio(cmd.audio_path), cmd.streaming, time.perf_counter())
+    def nbest_terms(self, memory: torch.Tensor, streaming: bool) -> list[NbestEntry]:
+        # The acoustic n-best over `memory` with the UNWEIGHTED LM and internal-LM sequence
+        # logprobs kept apart (0.0 without an LM, where no stage applies them). Neither weight
+        # moves the acoustic search, so Evaluate ranks one search at every (alpha, beta, bonus)
+        # by the same expression as _search_rescore, without decoding again.
         nbest = self._search(memory)
         ids_only = [ids for ids, _, _ in nbest]
-        lm = self.lm_scorer.raw_sequence_logprobs([self.tok.decode(ids) for ids in ids_only])
-        ilm = self.ilm_scorer.sequence_logprob_batch(ids_only)
+        lm = ilm = [0.0] * len(nbest)
+        if self.lm_scorer is not None:
+            lm = self.lm_scorer.raw_sequence_logprobs([self.tok.decode(ids) for ids in ids_only])
+            ilm = self.ilm_scorer.sequence_logprob_batch(ids_only)
         return [
-            NbestEntry(ids=ids, acoustic=ac, lm=lm[i], ilm=ilm[i])
-            for i, (ids, ac, _) in enumerate(nbest)
+            NbestEntry(ids, ac, lm[i], ilm[i], self._emit_times(frames, streaming))
+            for i, (ids, ac, frames) in enumerate(nbest)
         ]
 
     def _encode(
@@ -181,7 +182,7 @@ class StreamingDecoder_Handler:
         if streaming:
             return self._stream_encode(feats, start)
         lengths = torch.tensor([feats.shape[1]], device=device)
-        memory, out_len = self.model.encoder(feats, lengths)
+        memory, out_len, _ = self.model.encoder(feats, lengths)
         # No partials exist in a one-shot encoder call, so the latency is None (not 0.0).
         return memory[:, : int(out_len[0])], None
 

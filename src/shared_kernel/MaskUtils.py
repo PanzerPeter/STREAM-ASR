@@ -8,6 +8,25 @@ def make_pad_mask(lengths: torch.Tensor, max_len: int) -> torch.Tensor:
     return positions >= lengths.unsqueeze(1)  # [B, max_len]
 
 
+def make_future_mask(
+    lengths: torch.Tensor, seq_len: int, chunk_size: int, taps: int
+) -> torch.Tensor | None:
+    """[B, T, taps] bool: frame t may read frame t + j + 1 iff that frame is real and in t's chunk.
+
+    The conv's look-ahead stops at the attention chunk's right edge, the most a streaming chunk
+    holds, so batched forward and streaming see the same frames. chunk_size <= 0 = full context
+    (only the row's length bounds it); taps 0 -> None (causal conv only).
+    """
+    if taps <= 0:
+        return None
+    t = torch.arange(seq_len, device=lengths.device)
+    ahead = t[:, None] + torch.arange(1, taps + 1, device=lengths.device)  # [T, taps]
+    ok = ahead[None] < lengths[:, None, None]
+    if chunk_size > 0:
+        ok &= (ahead < (t // chunk_size + 1)[:, None] * chunk_size)[None]
+    return ok
+
+
 def make_chunk_mask(
     seq_len: int, chunk_size: int, left_context: int, device: torch.device
 ) -> torch.Tensor | None:

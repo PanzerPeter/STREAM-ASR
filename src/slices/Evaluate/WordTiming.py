@@ -9,8 +9,6 @@ import torch
 import torch.nn.functional as F
 import torchaudio.functional as AF
 
-from src.shared_kernel.LogMel_Transform import compute_log_mel
-
 # Words at each end of an utterance counted as its "edge".
 EDGE_WORDS = 2
 _REGIONS = ("first", "middle", "last")
@@ -67,14 +65,13 @@ def _word_groups(token_ids: list[int], tok: _WordTokenizer) -> list[list[int]]:
 
 @torch.no_grad()
 def reference_word_ends(
-    model, tok: _WordTokenizer, wave: torch.Tensor, text: str, frame_s: float
+    model, tok: _WordTokenizer, memory: torch.Tensor, text: str, frame_s: float
 ) -> list[float] | None:
-    """End time (s) of each reference word in a CTC forced alignment on the offline encoder, or
-    None when the alignment is infeasible (more tokens than frames)."""
-    device = model.ctc_head.weight.device
-    feats = compute_log_mel(wave).unsqueeze(0).to(device)
-    memory, out_len = model.encoder(feats, torch.tensor([feats.shape[1]], device=device))
-    log_probs = F.log_softmax(model.ctc_head(memory[:, : int(out_len[0])]).float(), dim=-1)
+    """End time (s) of each reference word in a CTC forced alignment over the OFFLINE encoder
+    memory [1, T, De] (the decode pass already holds it), or None when the alignment is infeasible
+    (more tokens than frames)."""
+    device = memory.device
+    log_probs = F.log_softmax(model.ctc_head(memory).float(), dim=-1)
     ids = tok.encode(text)
     if not ids or len(ids) > log_probs.shape[1]:
         return None
